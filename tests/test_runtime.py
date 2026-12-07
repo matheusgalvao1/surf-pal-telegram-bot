@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from conftest import FakeModel
+
+from surf_pal_bot.agent import AgentRuntime
+from surf_pal_bot.config import Settings
+
+SKILLS = Path(__file__).resolve().parents[1] / "skills"
+PROMPT = Path(__file__).resolve().parents[1] / "prompt" / "system.md"
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        stormglass_api_key="sg-x",
+        data_dir=tmp_path / "data",
+        skills_dir=SKILLS,
+        prompt_file=PROMPT,
+    )
+
+
+@pytest.mark.asyncio
+async def test_answer_runs_a_turn_and_persists_a_session(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_settings(tmp_path))
+    runtime._model = FakeModel("7.4/10, good.")  # no MCP, no network
+    runtime._tools = []
+
+    answer = await runtime.answer(42, "how is it?")
+    assert answer == "7.4/10, good."
+
+    session_dir = tmp_path / "data" / "sessions" / "session_tg-42"
+    assert session_dir.is_dir()
+    assert any(session_dir.rglob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_agent_gets_skill_and_reference_tool(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_settings(tmp_path))
+    agent = runtime.build_agent(7)
+    assert "read_skill_reference" in agent.tool_names
+    # Persona comes from prompt/system.md, the skill block from the plugin.
+    assert "Chicken Joe" in (agent.system_prompt or "")
+    assert "surf-pal" in str(agent.system_prompt_content)
+
+
+@pytest.mark.asyncio
+async def test_reset_only_drops_conversation_state(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    runtime = AgentRuntime(settings)
+    runtime._model = FakeModel("ok")
+    runtime._tools = []
+    await runtime.answer(5, "hi")
+
+    cache_marker = settings.snapshot_dir / "keep-me"
+    cache_marker.parent.mkdir(parents=True, exist_ok=True)
+    cache_marker.write_text("x", encoding="utf-8")
+
+    runtime.reset(5)
+    assert not (settings.sessions_dir / "session_tg-5").exists()
+    assert cache_marker.exists()

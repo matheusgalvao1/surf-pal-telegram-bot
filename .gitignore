@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local state created by the bot
+data/

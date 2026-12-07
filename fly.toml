@@ -1,0 +1,26 @@
+# Long polling only: no [http_service], no public port, no webhook.
+app = "surf-pal-bot"
+primary_region = "gru"
+
+kill_signal = "SIGINT"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  DATA_DIR = "/data"
+
+# Sessions, saved spots and the forecast snapshot cache must outlive a deploy.
+[[mounts]]
+  source = "surf_pal_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[deploy]
+  strategy = "immediate"

@@ -1,0 +1,175 @@
+"""Telegram front end: long polling, allowlist, one agent turn per message."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
+from aiogram.types import BotCommand, Message
+
+from .agent import AgentRuntime
+from .config import Settings
+from .formatting import chunk_markdown, to_telegram_html
+
+logger = logging.getLogger(__name__)
+
+PLACEHOLDER = "🌊 reading the forecast…"
+
+WELCOME = (
+    "<b>Surf Pal</b>\n\n"
+    "Ask me about a break and I'll tell you whether it's worth paddling out.\n\n"
+    "• <i>How's the surf today?</i>\n"
+    "• <i>Is Praia do Rosa worth it on Saturday?</i>\n"
+    "• <i>What's the tide doing this afternoon?</i>\n\n"
+    "/reset starts the conversation over. Your saved breaks and the forecast "
+    "cache are kept."
+)
+
+
+def _is_allowed(user_id: int, allowed: frozenset[int]) -> bool:
+    return not allowed or user_id in allowed
+
+
+async def _keep_typing(bot: Bot, chat_id: int) -> None:
+    with contextlib.suppress(asyncio.CancelledError):
+        while True:
+            with contextlib.suppress(TelegramBadRequest):
+                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            await asyncio.sleep(4)
+
+
+async def _reply_in_place(placeholder: Message, answer: str) -> None:
+    """Replace the placeholder with the first chunk, then append the rest."""
+    chunks = chunk_markdown(answer) or ["I don't have an answer for that."]
+    first, rest = chunks[0], chunks[1:]
+
+    try:
+        await placeholder.edit_text(to_telegram_html(first))
+    except TelegramBadRequest as exc:
+        logger.warning("HTML edit failed (%s), falling back to plain text", exc)
+        with contextlib.suppress(TelegramBadRequest):
+            await placeholder.edit_text(first, parse_mode=None)
+
+    for chunk in rest:
+        try:
+            await placeholder.answer(to_telegram_html(chunk))
+        except TelegramBadRequest:
+            await placeholder.answer(chunk, parse_mode=None)
+
+
+def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
+    dispatcher = Dispatcher()
+    router = Router(name="surf-pal")
+
+    @router.message(CommandStart())
+    async def start(message: Message) -> None:
+        await message.answer(WELCOME)
+
+    @router.message(Command("help"))
+    async def help_command(message: Message) -> None:
+        await message.answer(WELCOME)
+
+    @router.message(Command("whoami"))
+    async def whoami(message: Message) -> None:
+        await message.answer(f"Your Telegram user id is <code>{message.from_user.id}</code>.")
+
+    @router.message(Command("reset"))
+    async def reset(message: Message) -> None:
+        await asyncio.to_thread(runtime.reset, message.from_user.id)
+        await message.answer("Fresh start. Your saved breaks and cached forecasts are untouched.")
+
+    @router.message(F.text)
+    async def on_text(message: Message, bot: Bot) -> None:
+        user = message.from_user
+        if user is None or not _is_allowed(user.id, settings.allowlist):
+            logger.warning(
+                "rejected user_id=%s username=%s",
+                getattr(user, "id", None),
+                getattr(user, "username", None),
+            )
+            await message.answer(
+                f"This bot is private. Your Telegram user id is "
+                f"<code>{getattr(user, 'id', 'unknown')}</code>."
+            )
+            return
+
+        placeholder = await message.answer(PLACEHOLDER)
+        typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
+        try:
+            answer = await runtime.answer(message.from_user.id, message.text)
+        except TimeoutError:
+            logger.warning("agent timed out user_id=%s", message.from_user.id)
+            answer = "That one timed out. Try again, or ask a narrower question."
+        except Exception:
+            logger.exception("agent failed user_id=%s", message.from_user.id)
+            answer = "Something broke on my side. Try again in a moment."
+        finally:
+            typing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await typing
+
+        if not answer:
+            answer = "I couldn't put an answer together from that. Try rephrasing?"
+        await _reply_in_place(placeholder, answer)
+
+    @router.message()
+    async def on_other(message: Message) -> None:
+        if message.from_user and _is_allowed(message.from_user.id, settings.allowlist):
+            await message.answer("Send me a text question about a surf break.")
+
+    dispatcher.include_router(router)
+    return dispatcher
+
+
+async def run(settings: Settings) -> None:
+    if not settings.allowlist and os.getenv("FLY_APP_NAME"):
+        raise SystemExit(
+            "Refusing to run on Fly without TELEGRAM_ALLOWED_USER_IDS: this bot "
+            "spends a shared Stormglass quota. Set it with `fly secrets set`."
+        )
+
+    runtime = AgentRuntime(settings)
+    await asyncio.to_thread(runtime.start)
+
+    bot = Bot(
+        settings.telegram_bot_token.get_secret_value(),
+        default=DefaultBotProperties(
+            parse_mode=ParseMode.HTML,
+            link_preview_is_disabled=True,
+        ),
+    )
+    dispatcher = build_dispatcher(settings, runtime)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(dispatcher.stop_polling()))
+
+    try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="What this bot does"),
+                BotCommand(command="reset", description="Start the conversation over"),
+                BotCommand(command="whoami", description="Show your Telegram user id"),
+            ]
+        )
+        await dispatcher.start_polling(bot, allowed_updates=["message"])
+    finally:
+        await bot.session.close()
+        await asyncio.to_thread(runtime.stop)
+
+
+def setup_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)

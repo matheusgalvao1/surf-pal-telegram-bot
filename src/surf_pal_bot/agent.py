@@ -1,0 +1,170 @@
+"""The surf-pal agent: Strands + the shipped skill + the MCP server over stdio."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import shutil
+import sys
+import threading
+from pathlib import Path
+
+from mcp import StdioServerParameters, stdio_client
+from strands import Agent, AgentSkills
+from strands.agent.conversation_manager import SlidingWindowConversationManager
+from strands.models.openai import OpenAIModel
+from strands.session import FileSessionManager
+from strands.tools.mcp import MCPClient
+
+from .config import Settings
+from .prompt import load_system_prompt
+from .skill import build_reference_tool
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_mcp_command(settings: Settings) -> tuple[str, list[str]]:
+    """Find the surf-pal binary, preferring the one in this venv."""
+    if settings.surf_pal_mcp_command:
+        return settings.surf_pal_mcp_command, []
+    local = Path(sys.executable).with_name("surf-pal")
+    if local.is_file():
+        return str(local), []
+    return "uvx", ["surf-pal"]
+
+
+class AgentRuntime:
+    """Owns the long-lived MCP connection and builds a short-lived agent per message.
+
+    One MCP subprocess for the whole process lifetime: a stdio server is a
+    conversation, not a per-message command. Conversation history is restored from
+    disk by the session manager, so a fresh `Agent` per message is cheap and keeps
+    no stale tool state between Telegram users.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._client: MCPClient | None = None
+        self._tools: list = []
+        self._system_prompt = load_system_prompt(settings.prompt_file)
+        self._model = OpenAIModel(
+            client_args={
+                "api_key": settings.openrouter_api_key.get_secret_value(),
+                "base_url": settings.openrouter_base_url,
+                "default_headers": {
+                    # OpenRouter uses these for attribution only; harmless to set.
+                    "HTTP-Referer": "https://github.com/matheusgalvao1/surf-pal",
+                    "X-Title": "Surf Pal Telegram",
+                },
+            },
+            model_id=settings.model_id,
+            params={
+                "temperature": settings.model_temperature,
+                "max_tokens": settings.model_max_tokens,
+            },
+        )
+        self._reference_tool = build_reference_tool(settings.skills_dir)
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._semaphore = asyncio.Semaphore(2)
+
+    # -- lifecycle -----------------------------------------------------
+
+    def start(self) -> None:
+        """Spawn the MCP server and cache its tools. Blocking; call in a thread."""
+        self.settings.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        # Strands warns on every session lookup if this directory is group-readable,
+        # and a Fly volume arrives with the wrong mode.
+        self.settings.sessions_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.settings.sessions_dir, 0o700)
+        if not self.settings.spots_file.exists():
+            self.settings.spots_file.write_text('{"spots": {}}\n', encoding="utf-8")
+
+        command, args = resolve_mcp_command(self.settings)
+        logger.info(
+            "starting MCP server command=%s args=%s model=%s",
+            command,
+            args,
+            self.settings.model_id,
+        )
+        params = StdioServerParameters(
+            command=command,
+            args=args,
+            env={**os.environ, **self.settings.mcp_env()},
+        )
+        client = MCPClient(lambda: stdio_client(params), startup_timeout=60, auto_reconnect=True)
+        client.start()
+        self._client = client
+        self._tools = list(client.list_tools_sync())
+        logger.info("MCP tools ready: %d", len(self._tools))
+
+    def stop(self) -> None:
+        if self._client is not None:
+            self._client.stop(None, None, None)
+            self._client = None
+
+    def __enter__(self) -> AgentRuntime:
+        self.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.stop()
+
+    # -- agent ---------------------------------------------------------
+
+    def build_agent(self, user_id: int) -> Agent:
+        return Agent(
+            model=self._model,
+            tools=[*self._tools, self._reference_tool],
+            system_prompt=self._system_prompt,
+            plugins=[AgentSkills(skills=str(self.settings.skills_dir.resolve()))],
+            session_manager=FileSessionManager(
+                session_id=f"tg-{user_id}",
+                storage_dir=str(self.settings.sessions_dir.resolve()),
+            ),
+            conversation_manager=SlidingWindowConversationManager(
+                window_size=30, should_truncate_results=True
+            ),
+            # No console printer: the default handler writes tool calls to stdout.
+            callback_handler=None,
+        )
+
+    # -- public API ----------------------------------------------------
+
+    async def answer(self, user_id: int, text: str) -> str:
+        lock = self._locks.setdefault(user_id, asyncio.Lock())
+        async with lock, self._semaphore:
+            agent = self.build_agent(user_id)
+            cancel = threading.Event()
+            task = asyncio.create_task(
+                agent.invoke_async(
+                    text,
+                    cancel_signal=cancel,
+                    limits={
+                        "turns": self.settings.max_agent_turns,
+                        "output_tokens": self.settings.max_output_tokens,
+                    },
+                )
+            )
+            done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
+            if task in done:
+                return str(task.result()).strip()
+
+            # Ask the run to stop where it is, rather than yanking the coroutine:
+            # Strands executes model and tool calls in threads.
+            cancel.set()
+            done, _ = await asyncio.wait({task}, timeout=5)
+            if task not in done:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
+
+    def reset(self, user_id: int) -> None:
+        """Forget one user's conversation, leaving the surf-pal cache alone."""
+        session_dir = self.settings.sessions_dir / f"session_tg-{user_id}"
+        shutil.rmtree(session_dir, ignore_errors=True)
+        self._locks.pop(user_id, None)
