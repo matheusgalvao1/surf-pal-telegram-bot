@@ -1743,6 +1743,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiogram" },
+    { name = "aiohttp" },
     { name = "pydantic-settings" },
     { name = "strands-agents", extra = ["openai"] },
     { name = "surf-pal" },
@@ -1758,6 +1759,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiogram", specifier = ">=3.34.0" },
+    { name = "aiohttp", specifier = ">=3.10" },
     { name = "pydantic-settings", specifier = ">=2.16.4" },
     { name = "strands-agents", extras = ["openai"], specifier = ">=1.69.0" },
     { name = "surf-pal", specifier = ">=0.1.0" },

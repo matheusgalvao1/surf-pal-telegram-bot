@@ -59,3 +59,37 @@ def test_mcp_env_points_state_at_data_dir() -> None:
     assert env["SURF_PAL_CACHE_DIR"].startswith("/data/cache")
     assert env["SURF_PAL_SPOTS_FILE"].startswith("/data/spots.json")
     assert env["STORMGLASS_API_KEY"] == "sg-x"
+
+
+def _base_settings(**overrides) -> Settings:
+    return Settings(
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        stormglass_api_key="sg-x",
+        **overrides,
+    )
+
+
+def test_no_webhook_secret_means_long_polling(monkeypatch) -> None:
+    monkeypatch.delenv("FLY_APP_NAME", raising=False)
+    settings = _base_settings()
+    assert settings.webhook_secret is None
+    assert settings.public_base_url is None
+
+
+def test_blank_webhook_secret_counts_as_unset(monkeypatch) -> None:
+    monkeypatch.setenv("WEBHOOK_SECRET", "")
+    monkeypatch.delenv("FLY_APP_NAME", raising=False)
+    assert _base_settings().webhook_secret is None
+
+
+def test_public_url_defaults_to_the_fly_hostname(monkeypatch) -> None:
+    monkeypatch.setenv("FLY_APP_NAME", "surf-pal-bot")
+    assert _base_settings().public_base_url == "https://surf-pal-bot.fly.dev"
+
+
+def test_explicit_public_url_wins_and_loses_its_slash(monkeypatch) -> None:
+    monkeypatch.setenv("FLY_APP_NAME", "surf-pal-bot")
+    settings = _base_settings(webhook_base_url="https://bot.example.com/")
+    assert settings.public_base_url == "https://bot.example.com"

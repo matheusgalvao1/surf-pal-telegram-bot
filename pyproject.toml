@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.34.0",
+    "aiohttp>=3.10",
     "pydantic-settings>=2.16.4",
     "strands-agents[openai]>=1.69.0",
     "surf-pal>=0.1.0",
