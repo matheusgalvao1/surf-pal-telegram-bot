@@ -20,6 +20,7 @@ from strands.tools.mcp import MCPClient
 
 from .config import Settings
 from .prompt import load_system_prompt
+from .retention import prune_sessions
 from .skill import build_reference_tool
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ class AgentRuntime:
                 "temperature": settings.model_temperature,
                 "max_tokens": settings.model_max_tokens,
             },
+            context_window_limit=settings.model_context_window,
         )
         self._reference_tool = build_reference_tool(settings.skills_dir)
         self._locks: dict[int, asyncio.Lock] = {}
@@ -82,6 +84,7 @@ class AgentRuntime:
             os.chmod(self.settings.sessions_dir, 0o700)
         if not self.settings.spots_file.exists():
             self.settings.spots_file.write_text('{"spots": {}}\n', encoding="utf-8")
+        prune_sessions(self.settings.sessions_dir, self.settings.session_max_age_days)
 
         command, args = resolve_mcp_command(self.settings)
         logger.info(
@@ -126,7 +129,8 @@ class AgentRuntime:
                 storage_dir=str(self.settings.sessions_dir.resolve()),
             ),
             conversation_manager=SlidingWindowConversationManager(
-                window_size=30, should_truncate_results=True
+                window_size=self.settings.context_window_messages,
+                should_truncate_results=True,
             ),
             # No console printer: the default handler writes tool calls to stdout.
             callback_handler=None,

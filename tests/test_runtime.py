@@ -63,3 +63,22 @@ async def test_reset_only_drops_conversation_state(tmp_path: Path) -> None:
     runtime.reset(5)
     assert not (settings.sessions_dir / "session_tg-5").exists()
     assert cache_marker.exists()
+
+
+def test_window_and_context_limit_come_from_settings(tmp_path: Path) -> None:
+    settings = Settings(
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        stormglass_api_key="sg-x",
+        data_dir=tmp_path / "data",
+        skills_dir=SKILLS,
+        prompt_file=PROMPT,
+        context_window_messages=300,
+        model_context_window=128_000,
+    )
+    runtime = AgentRuntime(settings)
+    agent = runtime.build_agent(1)
+
+    assert agent.conversation_manager.window_size == 300
+    assert runtime._model.context_window_limit == 128_000

@@ -21,7 +21,7 @@ from .formatting import chunk_markdown, to_telegram_html
 
 logger = logging.getLogger(__name__)
 
-PLACEHOLDER = "🌊 reading the forecast…"
+RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
 
 WELCOME = (
     "<b>Surf Pal</b>\n\n"
@@ -46,23 +46,16 @@ async def _keep_typing(bot: Bot, chat_id: int) -> None:
             await asyncio.sleep(4)
 
 
-async def _reply_in_place(placeholder: Message, answer: str) -> None:
-    """Replace the placeholder with the first chunk, then append the rest."""
+async def _send_answer(message: Message, answer: str) -> None:
+    """Send the answer as one or more messages, newest last."""
     chunks = chunk_markdown(answer) or ["I don't have an answer for that."]
-    first, rest = chunks[0], chunks[1:]
-
-    try:
-        await placeholder.edit_text(to_telegram_html(first))
-    except TelegramBadRequest as exc:
-        logger.warning("HTML edit failed (%s), falling back to plain text", exc)
-        with contextlib.suppress(TelegramBadRequest):
-            await placeholder.edit_text(first, parse_mode=None)
-
-    for chunk in rest:
+    for chunk in chunks:
         try:
-            await placeholder.answer(to_telegram_html(chunk))
-        except TelegramBadRequest:
-            await placeholder.answer(chunk, parse_mode=None)
+            await message.answer(to_telegram_html(chunk))
+        except TelegramBadRequest as exc:
+            # Almost always markup the model invented; plain text beats dropping it.
+            logger.warning("HTML send failed (%s), falling back to plain text", exc)
+            await message.answer(chunk, parse_mode=None)
 
 
 def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
@@ -84,7 +77,7 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
     @router.message(Command("reset"))
     async def reset(message: Message) -> None:
         await asyncio.to_thread(runtime.reset, message.from_user.id)
-        await message.answer("Fresh start. Your saved breaks and cached forecasts are untouched.")
+        await message.answer(RESET_MESSAGE)
 
     @router.message(F.text)
     async def on_text(message: Message, bot: Bot) -> None:
@@ -101,7 +94,6 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
             )
             return
 
-        placeholder = await message.answer(PLACEHOLDER)
         typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
         try:
             answer = await runtime.answer(message.from_user.id, message.text)
@@ -118,7 +110,7 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
 
         if not answer:
             answer = "I couldn't put an answer together from that. Try rephrasing?"
-        await _reply_in_place(placeholder, answer)
+        await _send_answer(message, answer)
 
     @router.message()
     async def on_other(message: Message) -> None:

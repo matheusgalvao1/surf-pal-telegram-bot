@@ -58,6 +58,9 @@ Telegram ──long poll──▶ aiogram ──▶ Strands agent
 
 - One MCP subprocess for the process lifetime; a fresh agent per message, with
   history restored from disk.
+- One conversation per Telegram user, pruned at startup once it has been idle
+  for `SESSION_MAX_AGE_DAYS` (7). The model sees the last
+  `CONTEXT_WINDOW_MESSAGES` messages (100 ≈ 25 exchanges).
 - No `[http_service]`: outbound polling only, nothing publicly reachable.
 - One machine only — file-based sessions and long polling don't scale sideways.
 

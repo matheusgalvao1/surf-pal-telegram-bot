@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     max_output_tokens: int = 8000
     #: Wall-clock ceiling for one reply, so a stuck tool call cannot hang a chat.
     request_timeout_seconds: float = 120.0
+    #: Messages of history sent to the model. Four messages per surf exchange,
+    #: so 100 is about 25 exchanges. Every reply pays for this.
+    context_window_messages: int = 100
+    #: The model's real context limit, if you know it. Set this to the provider's
+    #: figure (e.g. 128000) so overflow is handled before the API 400s. Unset
+    #: leaves Strands guessing 200k, which is optimistic for many models.
+    model_context_window: int | None = None
 
     # --- surf-pal MCP server -------------------------------------------
     stormglass_api_key: SecretStr
@@ -48,6 +55,8 @@ class Settings(BaseSettings):
     skills_dir: Path = Path("skills")
     #: Persona and house rules. Edit markdown, not Python.
     prompt_file: Path = Path("prompt/system.md")
+    #: Delete conversations untouched for this long. 0 disables pruning.
+    session_max_age_days: int = 7
 
     @field_validator("telegram_allowed_user_ids", mode="before")
     @classmethod
