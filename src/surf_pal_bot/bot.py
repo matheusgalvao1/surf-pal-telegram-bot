@@ -1,4 +1,8 @@
-"""Telegram front end: long polling, allowlist, one agent turn per message."""
+"""Telegram front end: allowlist, one agent turn per message.
+
+Delivery is a webhook on Fly (so the machine can stop between messages) and long
+polling locally, where there is no public URL to post to.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from aiogram.types import BotCommand, Message
 from .agent import AgentRuntime
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
+from .webhook import WEBHOOK_PATH, run_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +137,39 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
     return dispatcher
 
 
+def resolve_webhook_url(settings: Settings) -> str | None:
+    """Where Telegram should post, or None to keep long polling.
+
+    Polling and Fly's autostop cannot coexist: fly.toml exposes an HTTP service
+    with ``min_machines_running = 0``, so an idle machine with nothing to wake it
+    would be stopped mid-poll and never come back. A missing secret on Fly is
+    therefore a configuration error, not something to fall back from.
+    """
+    if settings.webhook_secret is None:
+        if os.getenv("FLY_APP_NAME"):
+            raise SystemExit(
+                "Refusing to long-poll on Fly: fly.toml runs an autostopping HTTP "
+                "service, so the machine would stop itself and stay dead. Set "
+                "WEBHOOK_SECRET=`openssl rand -hex 32` with `fly secrets set`."
+            )
+        return None
+    base = settings.public_base_url
+    if base is None:
+        raise SystemExit(
+            "WEBHOOK_SECRET is set but the public URL is unknown: set "
+            "WEBHOOK_BASE_URL, or run on Fly where FLY_APP_NAME is provided."
+        )
+    return f"{base}{WEBHOOK_PATH}"
+
+
 async def run(settings: Settings) -> None:
     if not settings.allowlist and os.getenv("FLY_APP_NAME"):
         raise SystemExit(
             "Refusing to run on Fly without TELEGRAM_ALLOWED_USER_IDS: this bot "
             "spends a shared Stormglass quota. Set it with `fly secrets set`."
         )
+
+    webhook_url = resolve_webhook_url(settings)
 
     runtime = AgentRuntime(settings)
     await asyncio.to_thread(runtime.start)
@@ -151,10 +183,17 @@ async def run(settings: Settings) -> None:
     )
     dispatcher = build_dispatcher(settings, runtime)
 
+    stop = asyncio.Event()
+
+    def handle_signal() -> None:
+        stop.set()
+        if webhook_url is None:
+            asyncio.create_task(dispatcher.stop_polling())
+
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(dispatcher.stop_polling()))
+            loop.add_signal_handler(sig, handle_signal)
 
     try:
         await bot.set_my_commands(
@@ -164,7 +203,17 @@ async def run(settings: Settings) -> None:
                 BotCommand(command="whoami", description="Show your Telegram user id"),
             ]
         )
-        await dispatcher.start_polling(bot, allowed_updates=["message"])
+        if webhook_url is None:
+            await dispatcher.start_polling(bot, allowed_updates=["message"])
+        else:
+            await run_webhook(
+                bot,
+                dispatcher,
+                url=webhook_url,
+                secret=settings.webhook_secret.get_secret_value(),
+                stop=stop,
+                port=settings.port,
+            )
     finally:
         await bot.session.close()
         await asyncio.to_thread(runtime.stop)

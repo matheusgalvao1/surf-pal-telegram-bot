@@ -25,4 +25,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # the agent spawns as a subprocess.
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Webhook server (long polling locally needs nothing to be exposed).
+EXPOSE 8080
+
 CMD ["surf-pal-bot"]

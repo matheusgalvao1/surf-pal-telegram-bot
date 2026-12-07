@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -42,6 +43,16 @@ class Settings(BaseSettings):
     #: leaves Strands guessing 200k, which is optimistic for many models.
     model_context_window: int | None = None
 
+    # --- Delivery mode --------------------------------------------------
+    #: Shared secret Telegram echoes back on every webhook call. Set it to switch
+    #: from long polling to a webhook, which is what lets Fly stop the machine
+    #: between messages. Unset keeps polling (the right thing locally).
+    webhook_secret: SecretStr | None = None
+    #: Public base URL of this machine. Defaults to https://$FLY_APP_NAME.fly.dev.
+    webhook_base_url: str | None = None
+    #: Port the webhook server binds to; Fly routes its proxy here.
+    port: int = 8080
+
     # --- surf-pal MCP server -------------------------------------------
     stormglass_api_key: SecretStr
     surf_pal_timezone: str = "America/Sao_Paulo"
@@ -70,6 +81,14 @@ class Settings(BaseSettings):
     def _strip_model(cls, value: str) -> str:
         return value.strip()
 
+    @field_validator("webhook_secret", "webhook_base_url", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        """An empty env var means "not configured", not an empty secret."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @property
     def sessions_dir(self) -> Path:
         return self.data_dir / "sessions"
@@ -85,6 +104,14 @@ class Settings(BaseSettings):
     @property
     def allowlist(self) -> frozenset[int]:
         return frozenset(self.telegram_allowed_user_ids)
+
+    @property
+    def public_base_url(self) -> str | None:
+        """Where Telegram can reach us, or None when we don't know."""
+        if self.webhook_base_url:
+            return self.webhook_base_url.rstrip("/")
+        app_name = os.getenv("FLY_APP_NAME")
+        return f"https://{app_name}.fly.dev" if app_name else None
 
     def mcp_env(self) -> dict[str, str]:
         """Environment for the surf-pal subprocess.
