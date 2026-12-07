@@ -137,6 +137,14 @@ async def test_run_webhook_registers_and_never_deregisters() -> None:
     """
     bot = FakeBot()
     stop = asyncio.Event()
+    order: list[str] = []
+
+    async def on_listening() -> None:
+        order.append("listening")
+
+    def on_ready() -> None:
+        order.append("ready")
+
     task = asyncio.create_task(
         run_webhook(
             bot,  # type: ignore[arg-type]
@@ -147,6 +155,8 @@ async def test_run_webhook_registers_and_never_deregisters() -> None:
             host="127.0.0.1",
             port=0,
             keep_awake=False,
+            on_listening=on_listening,
+            on_ready=on_ready,
         )
     )
 
@@ -157,6 +167,9 @@ async def test_run_webhook_registers_and_never_deregisters() -> None:
 
     assert bot.webhook is not None
     assert bot.webhook["url"] == f"https://surf-pal-bot.fly.dev{WEBHOOK_PATH}"
+    # The port is bound before we talk to Telegram, and boot is only "complete"
+    # once the webhook is actually registered.
+    assert order == ["listening", "ready"]
     assert bot.webhook["secret_token"] == SECRET
     # Dropping the queue can eat the very update that woke the machine.
     assert bot.webhook["drop_pending_updates"] is False

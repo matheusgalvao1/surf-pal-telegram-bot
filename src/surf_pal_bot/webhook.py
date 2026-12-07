@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot, Dispatcher
@@ -35,6 +36,8 @@ IDLE_TICK_SECONDS = 2.0
 #: How long a redeploy waits for a turn already being written. fly.toml gives
 #: the process 30 s before SIGKILL.
 SHUTDOWN_GRACE_SECONDS = 20.0
+#: Registering the webhook is a Telegram call; never let it hold boot hostage.
+TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 
 TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("tasks", set)
 
@@ -128,6 +131,8 @@ async def run_webhook(
     host: str = "0.0.0.0",
     port: int = 8080,
     keep_awake: bool = True,
+    on_listening: Callable[[], Awaitable[None]] | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> None:
     """Serve updates until ``stop`` is set.
 
@@ -149,15 +154,24 @@ async def run_webhook(
     logger.info("listening on %s:%d, Telegram posts to %s", host, port, url)
 
     try:
-        await bot.set_webhook(
-            url=url,
-            secret_token=secret,
-            # Never drop the queue: the update that woke this machine may still
-            # be on its way, and dropping it is how a message disappears.
-            drop_pending_updates=False,
-            allowed_updates=dispatcher.resolve_used_update_types(),
+        # Bind first, talk to Telegram second: the machine is reachable and
+        # observable even if a Telegram call stalls.
+        if on_listening is not None:
+            await on_listening()
+        await asyncio.wait_for(
+            bot.set_webhook(
+                url=url,
+                secret_token=secret,
+                # Never drop the queue: the update that woke this machine may
+                # still be on its way, and dropping it is how a message vanishes.
+                drop_pending_updates=False,
+                allowed_updates=dispatcher.resolve_used_update_types(),
+            ),
+            TELEGRAM_CALL_TIMEOUT_SECONDS,
         )
         logger.info("webhook registered")
+        if on_ready is not None:
+            on_ready()
         await stop.wait()
     finally:
         # A deploy should not cut off an answer that is already being written.

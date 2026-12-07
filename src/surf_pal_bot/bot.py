@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import logging
 import os
 import signal
+import time
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -25,6 +27,14 @@ from .formatting import chunk_markdown, to_telegram_html
 from .webhook import WEBHOOK_PATH, run_webhook
 
 logger = logging.getLogger(__name__)
+
+#: A start-up that wedges (a DNS lookup with no timeout, a stuck MCP spawn) used
+#: to look like a dead machine: no logs, no port, no crash. After this long,
+#: Python dumps every thread's stack and exits, naming the culprit.
+BOOT_TIMEOUT_SECONDS = 120.0
+#: Telegram calls retry forever inside aiohttp, so a bad minute on the network
+#: can hold boot hostage. Bound them so we fail loudly and get restarted.
+TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 
 RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
 
@@ -163,6 +173,12 @@ def resolve_webhook_url(settings: Settings) -> str | None:
 
 
 async def run(settings: Settings) -> None:
+    started = time.monotonic()
+
+    def boot_complete() -> None:
+        faulthandler.cancel_dump_traceback_later()
+        logger.info("boot complete in %.1fs", time.monotonic() - started)
+
     if not settings.allowlist and os.getenv("FLY_APP_NAME"):
         raise SystemExit(
             "Refusing to run on Fly without TELEGRAM_ALLOWED_USER_IDS: this bot "
@@ -170,9 +186,11 @@ async def run(settings: Settings) -> None:
         )
 
     webhook_url = resolve_webhook_url(settings)
+    logger.info("starting delivery=%s", "webhook" if webhook_url else "long polling")
 
     runtime = AgentRuntime(settings)
     await asyncio.to_thread(runtime.start)
+    logger.info("agent runtime ready")
 
     bot = Bot(
         settings.telegram_bot_token.get_secret_value(),
@@ -182,6 +200,18 @@ async def run(settings: Settings) -> None:
         ),
     )
     dispatcher = build_dispatcher(settings, runtime)
+
+    async def register_commands() -> None:
+        await asyncio.wait_for(
+            bot.set_my_commands(
+                [
+                    BotCommand(command="start", description="What this bot does"),
+                    BotCommand(command="reset", description="Start the conversation over"),
+                    BotCommand(command="whoami", description="Show your Telegram user id"),
+                ]
+            ),
+            TELEGRAM_CALL_TIMEOUT_SECONDS,
+        )
 
     stop = asyncio.Event()
 
@@ -196,14 +226,9 @@ async def run(settings: Settings) -> None:
             loop.add_signal_handler(sig, handle_signal)
 
     try:
-        await bot.set_my_commands(
-            [
-                BotCommand(command="start", description="What this bot does"),
-                BotCommand(command="reset", description="Start the conversation over"),
-                BotCommand(command="whoami", description="Show your Telegram user id"),
-            ]
-        )
         if webhook_url is None:
+            await register_commands()
+            boot_complete()
             await dispatcher.start_polling(bot, allowed_updates=["message"])
         else:
             await run_webhook(
@@ -213,6 +238,8 @@ async def run(settings: Settings) -> None:
                 secret=settings.webhook_secret.get_secret_value(),
                 stop=stop,
                 port=settings.port,
+                on_listening=register_commands,
+                on_ready=boot_complete,
             )
     finally:
         await bot.session.close()
