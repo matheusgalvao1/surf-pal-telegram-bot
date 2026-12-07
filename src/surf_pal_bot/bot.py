@@ -76,7 +76,16 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
 
     @router.message(Command("reset"))
     async def reset(message: Message) -> None:
-        await asyncio.to_thread(runtime.reset, message.from_user.id)
+        user_id = message.from_user.id if message.from_user else None
+        logger.info("command=reset user_id=%s", user_id)
+        try:
+            if user_id is None:
+                raise ValueError("no user on the update")
+            await asyncio.to_thread(runtime.reset, user_id)
+        except Exception:
+            logger.exception("reset failed user_id=%s", user_id)
+            await message.answer("Couldn't clear that one — try again?")
+            return
         await message.answer(RESET_MESSAGE)
 
     @router.message(F.text)
@@ -94,6 +103,7 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
             )
             return
 
+        logger.info("message user_id=%s chars=%d", user.id, len(message.text or ""))
         typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
         try:
             answer = await runtime.answer(message.from_user.id, message.text)
@@ -114,6 +124,7 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
 
     @router.message()
     async def on_other(message: Message) -> None:
+        logger.info("unhandled update chat_id=%s type=%s", message.chat.id, message.content_type)
         if message.from_user and _is_allowed(message.from_user.id, settings.allowlist):
             await message.answer("Send me a text question about a surf break.")
 
