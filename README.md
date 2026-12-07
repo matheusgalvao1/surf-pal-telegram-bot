@@ -57,8 +57,12 @@ to boot on Fly with an empty allowlist.
 `min_machines_running = 0` keeps the machine stopped whenever the proxy has seen
 no traffic for a while, and Fly starts it again when Telegram posts an update.
 Idle cost is the 1 GB volume and the image — a few cents a month; you pay for the
-minutes you spend talking to it. The trade is a few seconds of cold start on the
-first message after a quiet spell, since the MCP server has to spawn again.
+minutes you spend talking to it.
+
+Measured on this app: it stops about **4–5 minutes** after the last request, and
+the first message after that takes around **20 seconds** to show signs of life —
+~2 s to boot (spawning the MCP server) plus the proxy retrying while the port
+comes up. That is the price of sleeping; a machine kept running answers in ~2 s.
 
 ## How it works
 
