@@ -1,7 +1,7 @@
 # Surf Pal on Telegram
 
 <p align="center">
-  <img src="docs/chicken-joe.jpg" alt="Chicken Joe, a rooster, surfing a wave" width="780">
+  <img src="docs/chicken-joe.jpg" alt="Chicken Joe, a rooster, surfing a wave" width="460">
 </p>
 
 A Telegram bot for surf forecasts, built on [Strands Agents](https://strandsagents.com)
