@@ -8,12 +8,6 @@ A Telegram bot for surf forecasts, built on [Strands Agents](https://strandsagen
 and the [`surf-pal`](https://pypi.org/project/surf-pal/) MCP server. Runs on Fly.io
 as one always-on machine using long polling.
 
-```
-you: is it worth paddling out at itacoatiara this afternoon?
-bot: 7.4/10, good. Best window 15:00–18:00: 3–4 ft, 11 s from the SSE, light
-     offshore. Confidence is medium, so the size could land either side of that.
-```
-
 ## Run locally
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
