@@ -1,5 +1,9 @@
 # Surf Pal on Telegram
 
+<p align="center">
+  <img src="docs/chicken-joe.jpg" alt="Chicken Joe, a rooster, surfing a wave" width="780">
+</p>
+
 A Telegram bot for surf forecasts, built on [Strands Agents](https://strandsagents.com)
 and the [`surf-pal`](https://pypi.org/project/surf-pal/) MCP server. Runs on Fly.io
 as one always-on machine using long polling.
