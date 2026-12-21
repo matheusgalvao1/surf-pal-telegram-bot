@@ -514,4 +514,37 @@ async def test_send_answer_retries_telegram_flood_control(monkeypatch) -> None:
     await _send_answer(FloodyMessage(), "hello")  # type: ignore[arg-type]
 
     assert len(attempts) == 2
->>>>>>> 678022a (Add open-access quotas, bounded queues and Telegram retry handling)
+
+
+@pytest.mark.asyncio
+async def test_webhook_update_id_reaches_quota_charge(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, user_daily_messages=1, user_burst_messages=0)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    update = _update(77, 5, "hello")
+
+    await dispatcher.feed_update(bot, update, update_id=77)
+    # Simulate replay of the same persisted update: the stored allowed
+    # decision means no second charge and no daily-limit rejection.
+    await dispatcher.feed_update(bot, update, update_id=77)
+
+    assert len(runtime.answers) == 2
+    assert store.stats()["messages_today"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pre_delete_update_cannot_recreate_deleted_history(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.mark_deleted(5, through_update_id=10)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(9, 5, "old message"), update_id=9)
+
+    assert runtime.answers == []
+    assert bot.texts == []
+    assert store.stats()["messages_today"] == 0

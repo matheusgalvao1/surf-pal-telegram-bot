@@ -16,10 +16,11 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.types import Update
 from aiohttp import ClientSession, ClientTimeout, web
 
-from .inbox import PendingInbox
+from .inbox import MemoryInbox, PendingInbox
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +28,7 @@ logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/tg"
 #: Anything can use this to see whether the machine came up.
 HEALTH_PATH = "/health"
-#: Update ids remembered for de-duplication. Telegram re-posts an update it did
-#: not get a 200 for, and a retry must never be answered twice.
+#: Update ids remembered for in-memory de-duplication helpers/tests.
 DEDUPE_CAPACITY = 1000
 #: A turn runs after we have already answered Telegram, so the proxy sees an
 #: idle machine and would stop it mid-answer. Ping ourselves to stay alive.
@@ -36,10 +36,12 @@ KEEP_AWAKE_SECONDS = 20.0
 #: How often to look for in-flight turns while there are none.
 IDLE_TICK_SECONDS = 2.0
 #: How long a redeploy waits for a turn already being written. fly.toml gives
-#: the process 130 s before SIGKILL.
+#: the process 130 s before SIGKILL. Pending inbox rows survive a forced stop.
 SHUTDOWN_GRACE_SECONDS = 115.0
 #: Registering the webhook is a Telegram call; never let it hold boot hostage.
 TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
+#: Backoff before retrying a pending update after a transient delivery error.
+RETRY_BACKOFF_SECONDS = 5.0
 
 TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("tasks", set)
 ACCEPTING_KEY: web.AppKey[list[bool]] = web.AppKey("accepting", list)
@@ -65,50 +67,130 @@ class RecentUpdates:
         return True
 
 
+def private_message_owner(update: Update) -> int | None:
+    """Sender id for a private text/command update, or None to ignore it."""
+    message = update.message
+    if message is None:
+        return None
+    chat = message.chat
+    if getattr(chat, "type", None) != "private":
+        return None
+    user = message.from_user
+    if user is not None and getattr(user, "id", None) is not None:
+        return int(user.id)
+    chat_id = getattr(chat, "id", None)
+    return int(chat_id) if chat_id is not None else None
+
+
 def build_app(
     bot: Bot,
     dispatcher: Dispatcher,
     secret: str,
     *,
     max_pending_updates: int = 1000,
-    inbox: PendingInbox | None = None,
+    inbox: PendingInbox | MemoryInbox | None = None,
 ) -> web.Application:
-    """An aiohttp app that persists, acks and answers accepted updates."""
-    seen = RecentUpdates()
-    tasks: set[asyncio.Task[None]] = set()
+    """An aiohttp app backed by one bounded inbox consumer."""
+    queue: PendingInbox | MemoryInbox = inbox or MemoryInbox()
+    tasks: set[asyncio.Task[Any]] = set()
     accepting = [True]
+    wake = asyncio.Event()
+    inflight: dict[int, asyncio.Task[None]] = {}
+    deferred_until: dict[int, float] = {}
+    consumer_task: asyncio.Task[None] | None = None
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
-    def mark_done(update_id: int) -> None:
-        if inbox is None:
-            return
+    async def dispatch_update(update: Update) -> tuple[str, float]:
         try:
-            inbox.remove(update_id)
-        except Exception:
-            logger.exception("could not clear pending update_id=%s", update_id)
-
-    async def feed(update: Update) -> None:
-        completed = False
-        try:
-            await dispatcher.feed_update(bot, update)
-            completed = True
+            await dispatcher.feed_update(bot, update, update_id=update.update_id)
         except asyncio.CancelledError:
             raise
+        except TelegramRetryAfter as exc:
+            logger.warning(
+                "retryable Telegram flood control update_id=%s retry_after=%ss",
+                update.update_id,
+                exc.retry_after,
+            )
+            return "retry", max(1.0, float(exc.retry_after))
+        except (TelegramNetworkError, TelegramServerError) as exc:
+            logger.warning("retryable Telegram error update_id=%s: %s", update.update_id, exc)
+            return "retry", RETRY_BACKOFF_SECONDS
         except Exception:
             logger.exception("failed to handle update_id=%s", update.update_id)
-            completed = True
-        if completed:
-            mark_done(update.update_id)
+            return "done", 0.0
+        return "done", 0.0
 
-    def schedule(update: Update, *, seen_update: bool = False) -> asyncio.Task[None]:
-        if not seen_update:
-            seen.first_sighting(update.update_id)
-        task = asyncio.create_task(feed(update))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-        return task
+    async def run_one(update_id: int, update: Update) -> None:
+        outcome = "done"
+        delay = 0.0
+        try:
+            outcome, delay = await dispatch_update(update)
+            if outcome == "done":
+                try:
+                    await asyncio.to_thread(queue.complete, update_id)
+                    deferred_until.pop(update_id, None)
+                except Exception:
+                    logger.exception("could not complete pending update_id=%s", update_id)
+                    deferred_until[update_id] = (
+                        asyncio.get_running_loop().time() + RETRY_BACKOFF_SECONDS
+                    )
+            else:
+                deferred_until[update_id] = asyncio.get_running_loop().time() + delay
+        finally:
+            inflight.pop(update_id, None)
+            if accepting[0]:
+                wake.set()
+
+    async def consume_pending() -> None:
+        while accepting[0]:
+            wake.clear()
+            try:
+                items = await asyncio.to_thread(queue.pending)
+            except Exception:
+                logger.exception("could not read pending inbox")
+                items = []
+            now = asyncio.get_running_loop().time()
+            for update_id, payload, _user_id in items:
+                if len(inflight) >= max_pending_updates:
+                    break
+                if update_id in inflight:
+                    continue
+                if deferred_until.get(update_id, 0.0) > now:
+                    continue
+                try:
+                    update = Update.model_validate_json(payload)
+                except ValueError:
+                    logger.error("dropping unreadable pending update_id=%s", update_id)
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(queue.complete, update_id)
+                    continue
+                if update.update_id != update_id or private_message_owner(update) is None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(queue.complete, update_id)
+                    continue
+                task = asyncio.create_task(run_one(update_id, update))
+                inflight[update_id] = task
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+
+            timeout = 1.0
+            if deferred_until:
+                next_at = min(deferred_until.values())
+                timeout = max(0.0, min(timeout, next_at - asyncio.get_running_loop().time()))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout=timeout)
+
+    async def start_consumer(_app: web.Application) -> None:
+        nonlocal consumer_task
+        consumer_task = asyncio.create_task(consume_pending())
+
+    async def stop_consumer(_app: web.Application) -> None:
+        if consumer_task is not None:
+            consumer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer_task
 
     async def handle(request: web.Request) -> web.Response:
         # Telegram echoes the secret we gave set_webhook, which is the whole
@@ -124,35 +206,32 @@ def build_app(
             logger.warning("malformed update body from %s", request.remote)
             return web.Response(status=400)
         # Parsing the body yields control to the event loop: re-check admission
-        # immediately before dedupe/persistence/acknowledgement.
+        # immediately before persistence/acknowledgement.
         if not accepting[0]:
             return web.Response(status=503, headers={"Retry-After": "5"})
 
-        if seen.contains(update.update_id):
-            logger.info("duplicate update_id=%s ignored", update.update_id)
+        owner = private_message_owner(update)
+        if owner is None:
+            logger.info("ignored non-private/unsupported update_id=%s", update.update_id)
             return web.json_response({"ok": True})
-        if len(tasks) >= max_pending_updates:
-            logger.warning("ingress full pending=%d update_id=%s", len(tasks), update.update_id)
+        try:
+            outcome = await asyncio.to_thread(
+                queue.accept,
+                update.update_id,
+                update.model_dump_json(),
+                user_id=owner,
+                max_pending=max_pending_updates,
+            )
+        except Exception:
+            logger.exception("could not persist update_id=%s", update.update_id)
             return web.Response(status=503, headers={"Retry-After": "5"})
-        if inbox is not None:
-            try:
-                inserted = await asyncio.to_thread(
-                    inbox.add, update.update_id, update.model_dump_json()
-                )
-            except Exception:
-                logger.exception("could not persist update_id=%s", update.update_id)
-                return web.Response(status=503, headers={"Retry-After": "5"})
-            if not inserted:
-                logger.info("duplicate update_id=%s ignored", update.update_id)
-                seen.first_sighting(update.update_id)
-                return web.json_response({"ok": True})
-        if not seen.first_sighting(update.update_id):
+        if outcome == "full":
+            logger.warning("ingress full update_id=%s", update.update_id)
+            return web.Response(status=503, headers={"Retry-After": "5"})
+        if outcome == "duplicate":
             logger.info("duplicate update_id=%s ignored", update.update_id)
             return web.json_response({"ok": True})
-
-        # Answer Telegram now, not in 40 seconds: the update is persisted and
-        # processed in the background; Telegram retries non-200 responses.
-        schedule(update, seen_update=True)
+        wake.set()
         return web.json_response({"ok": True})
 
     app = web.Application()
@@ -160,20 +239,8 @@ def build_app(
     app.router.add_post(WEBHOOK_PATH, handle)
     app[TASKS_KEY] = tasks
     app[ACCEPTING_KEY] = accepting
-
-    if inbox is not None:
-        for update_id, payload in inbox.pending():
-            try:
-                update = Update.model_validate_json(payload)
-            except ValueError:
-                logger.error("dropping unreadable pending update_id=%s", update_id)
-                mark_done(update_id)
-                continue
-            if seen.contains(update.update_id):
-                mark_done(update_id)
-                continue
-            seen.first_sighting(update.update_id)
-            schedule(update, seen_update=True)
+    app.on_startup.append(start_consumer)
+    app.on_cleanup.append(stop_consumer)
     return app
 
 
@@ -206,7 +273,7 @@ async def run_webhook(
     port: int = 8080,
     keep_awake: bool = True,
     max_pending_updates: int = 1000,
-    inbox: PendingInbox | None = None,
+    inbox: PendingInbox | MemoryInbox | None = None,
     on_listening: Callable[[], Awaitable[None]] | None = None,
     on_ready: Callable[[], None] | None = None,
 ) -> None:
@@ -257,9 +324,9 @@ async def run_webhook(
             on_ready()
         await stop.wait()
     finally:
-        # Stop accepting new updates and let Telegram retry them elsewhere while
-        # we drain everything already acknowledged. Re-check the task set in a
-        # loop: a done-callback can remove finished tasks while we wait.
+        # Stop accepting new updates and let Telegram retry them while we drain
+        # everything already acknowledged. Anything still pending stays durable
+        # in the inbox for replay after the next start.
         accepting[0] = False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + SHUTDOWN_GRACE_SECONDS

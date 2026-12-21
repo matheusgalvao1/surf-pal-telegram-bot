@@ -198,3 +198,27 @@ def test_block_check_and_quota_charge_are_atomic_in_one_transaction(tmp_path: Pa
     admin_allowed = store.consume_message(7, daily_cap=5, allow_blocked=True)
     assert admin_allowed.allowed
     assert store.stats()["messages_today"] == 1
+
+
+def test_quota_decision_is_persisted_per_update_id(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "bot.db")
+
+    first = store.consume_message(1, daily_cap=1, update_id=100)
+    replay = store.consume_message(1, daily_cap=1, update_id=100)
+    second = store.consume_message(1, daily_cap=1, update_id=101)
+    replay_second = store.consume_message(1, daily_cap=1, update_id=101)
+
+    assert first.allowed and replay.allowed
+    assert not second.allowed and second.reason == "daily"
+    assert not replay_second.allowed and replay_second.reason == "daily"
+    assert store.stats()["messages_today"] == 1
+
+
+def test_delete_cutoff_marks_older_updates_obsolete(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "bot.db")
+    store.mark_delete_cutoff(5, 10)
+
+    assert store.is_update_obsolete(5, 9) is True
+    assert store.is_update_obsolete(5, 10) is True
+    assert store.is_update_obsolete(5, 11) is False
+    assert store.is_update_obsolete(6, 9) is False

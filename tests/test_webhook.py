@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 import pytest
@@ -50,6 +51,19 @@ def _headers(secret: str = SECRET) -> dict[str, str]:
     return {"X-Telegram-Bot-Api-Secret-Token": secret}
 
 
+def _payload(update_id: int, *, user_id: int = 1, chat_type: str = "private") -> dict[str, Any]:
+    return {
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id,
+            "date": 1_700_000_000,
+            "chat": {"id": user_id, "type": chat_type},
+            "from": {"id": user_id, "is_bot": False, "first_name": "X"},
+            "text": "hi",
+        },
+    }
+
+
 async def _client(app: Any) -> TestClient:
     client = TestClient(TestServer(app))
     await client.start_server()
@@ -82,7 +96,7 @@ async def test_wrong_secret_is_rejected_before_the_update_is_parsed() -> None:
     dispatcher = FakeDispatcher()
     client = await _client(build_app(FakeBot(), dispatcher, SECRET))
     try:
-        response = await client.post(WEBHOOK_PATH, json={"update_id": 1}, headers=_headers("no"))
+        response = await client.post(WEBHOOK_PATH, json=_payload(1), headers=_headers("no"))
         assert response.status == 403
         assert dispatcher.updates == []
     finally:
@@ -93,7 +107,7 @@ async def test_update_is_acked_then_handled_exactly_once() -> None:
     dispatcher = FakeDispatcher()
     client = await _client(build_app(FakeBot(), dispatcher, SECRET))
     try:
-        first = await client.post(WEBHOOK_PATH, json={"update_id": 42}, headers=_headers())
+        first = await client.post(WEBHOOK_PATH, json=_payload(42), headers=_headers())
         assert first.status == 200
         await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
         assert [u.update_id for u in dispatcher.updates] == [42]
@@ -101,7 +115,7 @@ async def test_update_is_acked_then_handled_exactly_once() -> None:
         # Telegram re-posts anything it thinks timed out; the retry must not
         # produce a second answer.
         dispatcher.handled.clear()
-        retry = await client.post(WEBHOOK_PATH, json={"update_id": 42}, headers=_headers())
+        retry = await client.post(WEBHOOK_PATH, json=_payload(42), headers=_headers())
         assert retry.status == 200
         await asyncio.sleep(0.05)
         assert [u.update_id for u in dispatcher.updates] == [42]
@@ -123,7 +137,7 @@ async def test_malformed_body_is_a_400_not_a_crash() -> None:
 async def test_unknown_path_is_404() -> None:
     client = await _client(build_app(FakeBot(), FakeDispatcher(), SECRET))
     try:
-        response = await client.post("/anything", json={"update_id": 1}, headers=_headers())
+        response = await client.post("/anything", json=_payload(1), headers=_headers())
         assert response.status == 404
     finally:
         await client.close()
@@ -227,17 +241,17 @@ async def test_ingress_full_returns_503_and_allows_retry_later() -> None:
     app = build_app(FakeBot(), dispatcher, SECRET, max_pending_updates=1)
     client = await _client(app)
     try:
-        first = await client.post(WEBHOOK_PATH, json={"update_id": 1}, headers=_headers())
+        first = await client.post(WEBHOOK_PATH, json=_payload(1), headers=_headers())
         assert first.status == 200
         await asyncio.wait_for(dispatcher.started.wait(), timeout=2)
 
-        rejected = await client.post(WEBHOOK_PATH, json={"update_id": 2}, headers=_headers())
+        rejected = await client.post(WEBHOOK_PATH, json=_payload(2), headers=_headers())
         assert rejected.status == 503
         assert rejected.headers["Retry-After"] == "5"
 
         dispatcher.release.set()
         await asyncio.sleep(0.05)
-        retried = await client.post(WEBHOOK_PATH, json={"update_id": 2}, headers=_headers())
+        retried = await client.post(WEBHOOK_PATH, json=_payload(2), headers=_headers())
         assert retried.status == 200
         await asyncio.sleep(0.05)
         assert [u.update_id for u in dispatcher.updates] == [1, 2]
@@ -253,7 +267,7 @@ async def test_shutdown_flag_rejects_new_updates_with_retryable_status() -> None
     app[ACCEPTING_KEY][0] = False
     client = await _client(app)
     try:
-        response = await client.post(WEBHOOK_PATH, json={"update_id": 1}, headers=_headers())
+        response = await client.post(WEBHOOK_PATH, json=_payload(1), headers=_headers())
         assert response.status == 503
         assert response.headers["Retry-After"] == "5"
         assert dispatcher.updates == []
@@ -263,36 +277,58 @@ async def test_shutdown_flag_rejects_new_updates_with_retryable_status() -> None
 
 class FakeInbox:
     def __init__(self) -> None:
-        self.items: dict[int, str] = {}
+        self._lock = threading.Lock()
+        self.pending_rows: dict[int, tuple[str, int | None]] = {}
+        self.completed: set[int] = set()
 
-    def add(self, update_id: int, payload: str) -> bool:
-        if update_id in self.items:
-            return False
-        self.items[update_id] = payload
-        return True
+    def accept(
+        self,
+        update_id: int,
+        payload: str,
+        *,
+        user_id: int | None = None,
+        max_pending: int | None = None,
+    ) -> str:
+        with self._lock:
+            if update_id in self.pending_rows or update_id in self.completed:
+                return "duplicate"
+            if max_pending is not None and len(self.pending_rows) >= max_pending:
+                return "full"
+            self.pending_rows[update_id] = (payload, user_id)
+            return "accepted"
 
-    def remove(self, update_id: int) -> None:
-        self.items.pop(update_id, None)
+    def pending(self, limit: int | None = None) -> list[tuple[int, str, int | None]]:
+        with self._lock:
+            rows = sorted(self.pending_rows.items())
+            if limit is not None:
+                rows = rows[:limit]
+            return [(update_id, payload, user_id) for update_id, (payload, user_id) in rows]
 
-    def pending(self) -> list[tuple[int, str]]:
-        return sorted(self.items.items())
+    def complete(self, update_id: int) -> None:
+        with self._lock:
+            self.pending_rows.pop(update_id, None)
+            self.completed.add(update_id)
+
+    def delete_user_pending(self, user_id: int, *, through_update_id: int | None = None) -> int:
+        with self._lock:
+            doomed = [
+                update_id
+                for update_id, (_payload, owner) in self.pending_rows.items()
+                if owner == user_id
+                and (through_update_id is None or update_id <= through_update_id)
+            ]
+            for update_id in doomed:
+                self.pending_rows.pop(update_id, None)
+            return len(doomed)
+
+    def prune_old(self, max_age_hours: int) -> dict[str, int]:
+        return {"pending": 0, "completed": 0}
 
 
 def _update_json(update_id: int) -> str:
     from aiogram.types import Update
 
-    return Update.model_validate(
-        {
-            "update_id": update_id,
-            "message": {
-                "message_id": update_id,
-                "date": 1_700_000_000,
-                "chat": {"id": 1, "type": "private"},
-                "from": {"id": 1, "is_bot": False, "first_name": "X"},
-                "text": "hi",
-            },
-        }
-    ).model_dump_json()
+    return Update.model_validate(_payload(update_id)).model_dump_json()
 
 
 async def test_accepted_update_is_persisted_then_removed_after_processing() -> None:
@@ -301,25 +337,26 @@ async def test_accepted_update_is_persisted_then_removed_after_processing() -> N
     app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
     client = await _client(app)
     try:
-        response = await client.post(WEBHOOK_PATH, json={"update_id": 7}, headers=_headers())
+        response = await client.post(WEBHOOK_PATH, json=_payload(7), headers=_headers())
         assert response.status == 200
         await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
         await asyncio.sleep(0.05)
-        assert inbox.items == {}
+        assert inbox.pending_rows == {}
+        assert inbox.completed == {7}
     finally:
         await client.close()
 
 
 async def test_persistence_failure_returns_retryable_503() -> None:
     class BrokenInbox(FakeInbox):
-        def add(self, update_id: int, payload: str) -> bool:
+        def accept(self, update_id: int, payload: str, **kwargs: Any) -> str:
             raise OSError("disk full")
 
     dispatcher = FakeDispatcher()
     app = build_app(FakeBot(), dispatcher, SECRET, inbox=BrokenInbox())  # type: ignore[arg-type]
     client = await _client(app)
     try:
-        response = await client.post(WEBHOOK_PATH, json={"update_id": 8}, headers=_headers())
+        response = await client.post(WEBHOOK_PATH, json=_payload(8), headers=_headers())
         assert response.status == 503
         assert response.headers["Retry-After"] == "5"
         assert dispatcher.updates == []
@@ -327,15 +364,184 @@ async def test_persistence_failure_returns_retryable_503() -> None:
         await client.close()
 
 
+async def test_concurrent_redelivery_dispatches_once_when_inserts_finish_reversed() -> None:
+    class ReorderedInbox(FakeInbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.first_entered = threading.Event()
+            self.allow_first = threading.Event()
+            self.calls = 0
+
+        def accept(self, update_id: int, payload: str, **kwargs: Any) -> str:
+            with self._lock:
+                self.calls += 1
+                call_number = self.calls
+            if call_number == 1:
+                self.first_entered.set()
+                self.allow_first.wait(timeout=2)
+            else:
+                self.allow_first.set()
+            return super().accept(update_id, payload, **kwargs)
+
+    inbox = ReorderedInbox()
+    dispatcher = FakeDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        first = asyncio.create_task(
+            client.post(WEBHOOK_PATH, json=_payload(51), headers=_headers())
+        )
+        await asyncio.to_thread(inbox.first_entered.wait, 2)
+        second = asyncio.create_task(
+            client.post(WEBHOOK_PATH, json=_payload(51), headers=_headers())
+        )
+        responses = await asyncio.gather(first, second)
+        assert [response.status for response in responses] == [200, 200]
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert [u.update_id for u in dispatcher.updates] == [51]
+        assert inbox.completed == {51}
+    finally:
+        await client.close()
+
+
+async def test_group_update_is_discarded_before_persistence() -> None:
+    inbox = FakeInbox()
+    dispatcher = FakeDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        response = await client.post(
+            WEBHOOK_PATH,
+            json=_payload(12, user_id=-100, chat_type="group"),
+            headers=_headers(),
+        )
+        assert response.status == 200
+        await asyncio.sleep(0.05)
+        assert inbox.pending_rows == {}
+        assert dispatcher.updates == []
+    finally:
+        await client.close()
+
+
 async def test_pending_update_is_replayed_on_startup() -> None:
     inbox = FakeInbox()
-    inbox.items[9] = _update_json(9)
+    inbox.pending_rows[9] = (_update_json(9), 1)
     dispatcher = FakeDispatcher()
-    build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
-    await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
-    await asyncio.sleep(0.05)
-    assert [u.update_id for u in dispatcher.updates] == [9]
-    assert inbox.items == {}
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert [u.update_id for u in dispatcher.updates] == [9]
+        assert inbox.pending_rows == {}
+        assert inbox.completed == {9}
+    finally:
+        await client.close()
+
+
+async def test_replay_backlog_is_scheduled_within_capacity() -> None:
+    class ControlledDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = asyncio.Event()
+            self.active = 0
+            self.max_active = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.updates.append(update)
+            self.handled.set()
+            await self.release.wait()
+            self.active -= 1
+
+    inbox = FakeInbox()
+    for update_id in (1, 2, 3):
+        inbox.pending_rows[update_id] = (_update_json(update_id), 1)
+    dispatcher = ControlledDispatcher()
+    app = build_app(
+        FakeBot(),
+        dispatcher,
+        SECRET,
+        max_pending_updates=1,
+        inbox=inbox,  # type: ignore[arg-type]
+    )
+    client = await _client(app)
+    try:
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert dispatcher.max_active == 1
+        assert [u.update_id for u in dispatcher.updates] == [1]
+        dispatcher.release.set()
+        for _ in range(100):
+            if len(dispatcher.updates) == 3 and not inbox.pending_rows:
+                break
+            await asyncio.sleep(0.02)
+        assert dispatcher.max_active == 1
+        assert sorted(u.update_id for u in dispatcher.updates) == [1, 2, 3]
+        assert inbox.completed == {1, 2, 3}
+    finally:
+        await client.close()
+
+
+async def test_retryable_dispatch_failure_keeps_pending_and_retries(monkeypatch) -> None:
+    from aiogram.exceptions import TelegramNetworkError
+
+    import surf_pal_bot.webhook as webhook_module
+
+    monkeypatch.setattr(webhook_module, "RETRY_BACKOFF_SECONDS", 0.01)
+
+    class FlakyDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise TelegramNetworkError(SimpleNamespace(), "network down")
+            self.updates.append(update)
+            self.handled.set()
+
+    from types import SimpleNamespace
+
+    inbox = FakeInbox()
+    dispatcher = FlakyDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(61), headers=_headers())
+        assert response.status == 200
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert dispatcher.calls == 2
+        assert inbox.pending_rows == {}
+        assert inbox.completed == {61}
+    finally:
+        await client.close()
+
+
+async def test_terminal_dispatch_failure_completes_update() -> None:
+    class TerminalDispatcher(FakeDispatcher):
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            raise RuntimeError("bad handler")
+
+    inbox = FakeInbox()
+    dispatcher = TerminalDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(62), headers=_headers())
+        assert response.status == 200
+        for _ in range(100):
+            if inbox.completed:
+                break
+            await asyncio.sleep(0.02)
+        assert inbox.pending_rows == {}
+        assert inbox.completed == {62}
+    finally:
+        await client.close()
 
 
 async def test_admission_rechecked_after_slow_body_returns_503() -> None:
@@ -412,17 +618,18 @@ async def test_shutdown_deadline_cancels_inflight_and_keeps_pending_update(monke
         async with aiohttp.ClientSession() as session:
             response = await session.post(
                 f"http://127.0.0.1:{port}{WEBHOOK_PATH}",
-                json={"update_id": 321},
+                json=_payload(321),
                 headers=_headers(),
             )
             assert response.status == 200
             await response.read()
         await asyncio.wait_for(dispatcher.started.wait(), timeout=2)
-        assert set(inbox.items) == {321}
+        assert set(inbox.pending_rows) == {321}
 
         stop.set()
         await asyncio.wait_for(server_task, timeout=5)
-        assert set(inbox.items) == {321}
+        assert set(inbox.pending_rows) == {321}
+        assert inbox.completed == set()
     finally:
         if not server_task.done():
             server_task.cancel()

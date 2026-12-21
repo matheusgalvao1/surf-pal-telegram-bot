@@ -103,12 +103,15 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
   exchanges by default, to keep open-access costs bounded).
 - Open-access safeguards: per-user burst token bucket, per-user and whole-bot
   daily message caps, input-length limit, one active plus bounded queued turn
-  per user, a bounded global concurrency queue, and a bounded ingress backlog
-  (`MAX_PENDING_UPDATES`, returning 503 so Telegram retries during bursts or
-  shutdown). Open-Meteo calls are additionally reserved against
-  `SURF_PAL_DAILY_CALL_BUDGET` at the provider boundary. All are
-  environment-tunable (see `.env.example`); `/stats` for admins shows today's
-  messages and tokens.
+  per user, a bounded global concurrency queue, and a durable `pending_updates`
+  inbox. Accepted private updates are persisted before the 200 ack, processed
+  by one bounded consumer, and replayed after a crash or transient Telegram
+  failure; `/tg` returns 503 when the backlog is full or during shutdown.
+  Completed update ids are retained for the redelivery window and `/delete`
+  purges that user's pending updates and invalidates older turns. Open-Meteo
+  usage is reserved in local quota units against `SURF_PAL_DAILY_CALL_BUDGET`
+  at the provider boundary. All are environment-tunable (see `.env.example`);
+  `/stats` for admins shows today's messages and tokens.
 - One machine only — file-based sessions, SQLite state and a single volume
   don't scale sideways.
 
@@ -116,10 +119,13 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
 
 `SURF_PAL_PROVIDER` selects the forecast backend:
 
-- **Open-Meteo** (`openmeteo`, keyless): 10,000 calls/day, 7-day horizon, 2 calls
-  per forecast fetch. Supports forecasts, modelled sea level, derived tide
-  extremes, sunrise/sunset and land elevation; no `fetch_point_data`, tide
-  stations or moon phases.
+- **Open-Meteo** (`openmeteo`, keyless): 10,000 quota units/day on the free
+  tier, 7-day horizon. A normal uncached forecast makes two HTTP requests
+  (marine + weather) but reserves three local quota units because the marine
+  request has more than 10 variables; `SURF_PAL_DAILY_CALL_BUDGET=9000` reserves
+  local units below the allowance and serves cache hits even when exhausted.
+  Supports forecasts, modelled sea level, derived tide extremes, sunrise/sunset
+  and land elevation; no `fetch_point_data`, tide stations or moon phases.
 - **Stormglass** (`stormglass`, default): 10 requests/day on the free tier and a
   15-day horizon. Supports station tides, raw point data, moon phases and
   bathymetry.

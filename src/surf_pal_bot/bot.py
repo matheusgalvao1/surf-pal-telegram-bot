@@ -227,6 +227,7 @@ def build_dispatcher(
     settings: Settings,
     runtime: AgentRuntime,
     store: UserStore,
+    inbox: PendingInbox | None = None,
 ) -> Dispatcher:
     dispatcher = Dispatcher()
     dispatcher.message.outer_middleware(PrivateChatMiddleware())
@@ -266,14 +267,25 @@ def build_dispatcher(
         await _reply(message, RESET_MESSAGE)
 
     @router.message(Command("delete"))
-    async def delete(message: Message) -> None:
+    async def delete(message: Message, update_id: int | None = None) -> None:
         user_id = private_sender_id(message)
         if user_id is None:
             return
         logger.info("command=delete user_id=%s", user_id)
         try:
+            if inbox is not None:
+                await asyncio.to_thread(
+                    inbox.delete_user_pending,
+                    user_id,
+                    through_update_id=update_id,
+                )
+            await asyncio.to_thread(store.mark_delete_cutoff, user_id, update_id)
             await runtime.delete_user_data(user_id)
-            await asyncio.to_thread(store.mark_deleted, user_id)
+            await asyncio.to_thread(
+                store.mark_deleted,
+                user_id,
+                through_update_id=update_id,
+            )
         except Exception:
             logger.exception("delete failed user_id=%s", user_id)
             await _reply(message, "Couldn't delete that data — try again?")
@@ -346,7 +358,7 @@ def build_dispatcher(
         await set_blocked(message, blocked=False)
 
     @router.message(F.text)
-    async def on_text(message: Message, bot: Bot) -> None:
+    async def on_text(message: Message, bot: Bot, update_id: int | None = None) -> None:
         record = await admit_user(message, settings, store)
         if record is None:
             return
@@ -361,6 +373,8 @@ def build_dispatcher(
 
         async def prepare_turn() -> None:
             # Re-check block and charge quota atomically once a turn slot exists.
+            if await asyncio.to_thread(store.is_update_obsolete, record.user_id, update_id):
+                raise TurnRejected("deleted")
             decision = await asyncio.to_thread(
                 store.consume_message,
                 record.user_id,
@@ -369,6 +383,7 @@ def build_dispatcher(
                 burst_capacity=settings.user_burst_messages,
                 burst_window_seconds=settings.user_burst_window_seconds,
                 allow_blocked=settings.is_admin(record.user_id),
+                update_id=update_id,
             )
             if not decision.allowed:
                 if decision.reason == "blocked":
@@ -389,6 +404,8 @@ def build_dispatcher(
             answer = limit_message(exc.decision, settings)
         except TurnRejected as exc:
             logger.info("turn rejected user_id=%s reason=%s", record.user_id, exc.reason)
+            if exc.reason == "deleted":
+                return
             if exc.reason == "blocked":
                 answer = "This bot isn't available for your account."
             else:
@@ -477,6 +494,7 @@ async def _maintenance_loop(
     settings: Settings,
     runtime: AgentRuntime,
     store: UserStore,
+    inbox: PendingInbox,
 ) -> None:
     """Prune idle sessions/data while a busy machine stays warm."""
     while True:
@@ -497,6 +515,16 @@ async def _maintenance_loop(
                 )
         except Exception:
             logger.exception("periodic data pruning failed")
+        try:
+            pruned_inbox = await asyncio.to_thread(inbox.prune_old, settings.inbox_retention_hours)
+            if pruned_inbox["pending"] or pruned_inbox["completed"]:
+                logger.info(
+                    "periodic inbox prune pending=%d completed=%d",
+                    pruned_inbox["pending"],
+                    pruned_inbox["completed"],
+                )
+        except Exception:
+            logger.exception("periodic inbox pruning failed")
 
 
 async def run(settings: Settings) -> None:
@@ -533,6 +561,7 @@ async def run(settings: Settings) -> None:
 
     store = UserStore(settings.db_path)
     inbox = PendingInbox(settings.db_path)
+    await asyncio.to_thread(inbox.prune_old, settings.inbox_retention_hours)
     pruned = await asyncio.to_thread(store.prune_data, settings.data_retention_days)
     if pruned["usage_rows"] or pruned["users"]:
         logger.info(
@@ -542,7 +571,7 @@ async def run(settings: Settings) -> None:
         )
     runtime = AgentRuntime(settings, user_store=store)
     await asyncio.to_thread(runtime.start)
-    maintenance = asyncio.create_task(_maintenance_loop(settings, runtime, store))
+    maintenance = asyncio.create_task(_maintenance_loop(settings, runtime, store, inbox))
     logger.info("agent runtime ready")
 
     bot = Bot(
@@ -552,7 +581,7 @@ async def run(settings: Settings) -> None:
             link_preview_is_disabled=True,
         ),
     )
-    dispatcher = build_dispatcher(settings, runtime, store)
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)
 
     async def register_commands() -> None:
         await asyncio.wait_for(

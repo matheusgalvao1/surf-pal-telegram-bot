@@ -43,6 +43,21 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     tokens REAL NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS update_quotas (
+    update_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    reason TEXT,
+    retry_after_seconds INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deleted_updates (
+    user_id INTEGER PRIMARY KEY,
+    through_update_id INTEGER NOT NULL
+);
 """
 
 
@@ -196,6 +211,7 @@ class UserStore:
         burst_window_seconds: float = 60.0,
         now: datetime | None = None,
         allow_blocked: bool = False,
+        update_id: int | None = None,
     ) -> LimitDecision:
         """Atomically check limits and count one accepted message.
 
@@ -219,22 +235,62 @@ class UserStore:
                     return LimitDecision(False, "blocked")
             current = now or datetime.now(UTC)
             day = current.date().isoformat()
+            if update_id is not None:
+                prior = conn.execute(
+                    """
+                    SELECT allowed, reason, retry_after_seconds
+                    FROM update_quotas WHERE update_id = ?
+                    """,
+                    (update_id,),
+                ).fetchone()
+                if prior is not None:
+                    conn.commit()
+                    return LimitDecision(
+                        bool(int(prior["allowed"])),
+                        prior["reason"],
+                        int(prior["retry_after_seconds"]),
+                    )
+
+            def remember(decision: LimitDecision) -> None:
+                if update_id is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO update_quotas
+                        (update_id, user_id, day, allowed, reason, retry_after_seconds, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        update_id,
+                        user_id,
+                        day,
+                        int(decision.allowed),
+                        decision.reason,
+                        decision.retry_after_seconds,
+                        current.isoformat(),
+                    ),
+                )
+
             if daily_cap > 0:
                 row = conn.execute(
                     "SELECT messages FROM daily_usage WHERE user_id = ? AND day = ?",
                     (user_id, day),
                 ).fetchone()
                 if row is not None and int(row["messages"]) >= daily_cap:
+                    decision = LimitDecision(False, "daily")
+                    remember(decision)
                     conn.commit()
-                    return LimitDecision(False, "daily")
+                    return decision
             if global_cap > 0:
                 total = conn.execute(
                     "SELECT COALESCE(SUM(messages), 0) FROM daily_usage WHERE day = ?",
                     (day,),
                 ).fetchone()[0]
                 if int(total) >= global_cap:
+                    decision = LimitDecision(False, "global")
+                    remember(decision)
                     conn.commit()
-                    return LimitDecision(False, "global")
+                    return decision
 
             if burst_capacity > 0 and burst_window_seconds > 0:
                 refill_rate = burst_capacity / burst_window_seconds
@@ -265,9 +321,11 @@ class UserStore:
                         """,
                         (user_id, tokens, stamp.isoformat()),
                     )
-                    conn.commit()
                     retry = max(1, math.ceil((1.0 - tokens) / refill_rate))
-                    return LimitDecision(False, "burst", retry)
+                    decision = LimitDecision(False, "burst", retry)
+                    remember(decision)
+                    conn.commit()
+                    return decision
                 tokens -= 1.0
                 conn.execute(
                     """
@@ -289,6 +347,7 @@ class UserStore:
                 """,
                 (user_id, day),
             )
+            remember(LimitDecision(True))
             conn.commit()
             return LimitDecision(True)
         except Exception:
@@ -297,7 +356,22 @@ class UserStore:
         finally:
             conn.close()
 
-    def mark_deleted(self, user_id: int) -> None:
+    def mark_delete_cutoff(self, user_id: int, through_update_id: int | None) -> None:
+        """Invalidate queued turns older than this /delete before data removal."""
+        if through_update_id is None:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO deleted_updates (user_id, through_update_id)
+                VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    through_update_id = MAX(through_update_id, excluded.through_update_id)
+                """,
+                (user_id, through_update_id),
+            )
+
+    def mark_deleted(self, user_id: int, *, through_update_id: int | None = None) -> None:
         """Remember that the user cleared their content; keep usage counters."""
         now = _now()
         with self._connect() as conn:
@@ -311,6 +385,18 @@ class UserStore:
                 """,
                 (user_id, now, now, now),
             )
+        self.mark_delete_cutoff(user_id, through_update_id)
+
+    def is_update_obsolete(self, user_id: int, update_id: int | None) -> bool:
+        """True when an update predates this user's latest /delete."""
+        if update_id is None:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT through_update_id FROM deleted_updates WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return row is not None and update_id <= int(row["through_update_id"])
 
     def prune_data(
         self,
@@ -331,6 +417,7 @@ class UserStore:
         with self._connect() as conn:
             usage = conn.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff_date,)).rowcount
             conn.execute("DELETE FROM rate_limits WHERE updated_at < ?", (cutoff_iso,))
+            conn.execute("DELETE FROM update_quotas WHERE created_at < ?", (cutoff_iso,))
             users = conn.execute(
                 "DELETE FROM users WHERE updated_at < ? AND blocked_at IS NULL",
                 (cutoff_iso,),
