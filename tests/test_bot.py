@@ -897,3 +897,100 @@ async def test_dispatcher_lock_respects_per_user_queue_limit(tmp_path: Path) -> 
 
     assert len(runtime.answers) == 1
     assert any("previous question" in text for text in bot.texts)
+
+
+@pytest.mark.asyncio
+async def test_recovered_final_chunk_progress_is_persisted_before_resume(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import PendingInbox, ReplyCache
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    cache = ReplyCache()
+    update = _update(15, 5, "hello", message_id=150)
+    inbox.accept(15, update.model_dump_json(), user_id=5, message_id=150)
+    answer = "a" * 4000
+    inbox.save_reply(15, answer)
+    inbox.advance_delivery(15, 1)
+    cache.set(15, 5, answer, 2)  # both chunks already sent, progress write had failed
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(
+        settings,
+        runtime,
+        store,
+        inbox=inbox,
+        reply_cache=cache,
+    )
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, update, update_id=15)
+
+    assert runtime.answers == []
+    assert bot.texts == []
+    assert inbox.delivery_state(15) == (answer, 2)
+    assert cache.get(15) is None
+
+
+@pytest.mark.asyncio
+async def test_saved_reply_defers_instead_of_busy_reply_when_lock_busy(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import PendingInbox, ReplyCache
+    from surf_pal_bot.webhook import DeliveryDeferred
+
+    class BlockingRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
+            if prepare is not None:
+                await prepare()
+            self.started.set()
+            await self.release.wait()
+            self.answers.append((user_id, text))
+            return "ok"
+
+    settings = _settings(tmp_path, queue_timeout_seconds=0.0)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    cache = ReplyCache()
+    second = _update(2, 5, "second", message_id=20)
+    inbox.accept(2, second.model_dump_json(), user_id=5, message_id=20)
+    inbox.save_reply(2, "saved answer")
+    runtime = BlockingRuntime()
+    dispatcher = build_dispatcher(
+        settings,
+        runtime,
+        store,
+        inbox=inbox,
+        reply_cache=cache,
+    )
+    bot = FakeBot()
+
+    first_task = asyncio.create_task(
+        dispatcher.feed_update(bot, _update(1, 5, "first", message_id=10))
+    )
+    await asyncio.wait_for(runtime.started.wait(), timeout=2)
+    with pytest.raises(DeliveryDeferred):
+        await dispatcher.feed_update(bot, second, update_id=2)
+    assert not any("previous question" in text for text in bot.texts)
+    assert [row.update_id for row in inbox.pending()] == [2]
+    runtime.release.set()
+    await first_task
+
+
+@pytest.mark.asyncio
+async def test_delete_evicts_cached_reply(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import ReplyCache
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    cache = ReplyCache()
+    cache.set(20, 5, "old failed reply", 1)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, reply_cache=cache)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(21, 5, "/delete", message_id=21))
+
+    assert cache.get(20) is None

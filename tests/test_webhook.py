@@ -637,3 +637,43 @@ async def test_storage_failure_uses_retry_budget_separately_from_telegram(monkey
         assert inbox.completed == {63}
     finally:
         await client.close()
+
+
+async def test_failed_defer_write_uses_bounded_memory_backoff(monkeypatch) -> None:
+    import surf_pal_bot.webhook as webhook_module
+    from surf_pal_bot.inbox import InboxPersistenceError
+
+    monkeypatch.setattr(webhook_module, "RETRY_BACKOFF_SECONDS", 0.05)
+
+    class BrokenDeferInbox(FakeInbox):
+        def defer(self, update_id: int, delay_seconds: float) -> bool:
+            raise OSError("disk locked")
+
+    class StorageFailDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            raise InboxPersistenceError("database is locked")
+
+    inbox = BrokenDeferInbox()
+    dispatcher = StorageFailDispatcher()
+    app = build_app(
+        FakeBot(),
+        dispatcher,
+        SECRET,
+        max_delivery_attempts=1,
+        inbox=inbox,  # type: ignore[arg-type]
+    )
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(64), headers=_headers())
+        assert response.status == 200
+        await asyncio.sleep(0.1)
+        # Bounded in-memory backoff: only a handful of retries, not a spin.
+        assert 1 <= dispatcher.calls <= 3
+        assert set(inbox.pending_rows) == {64}
+    finally:
+        await client.close()

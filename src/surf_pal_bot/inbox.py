@@ -481,3 +481,39 @@ class MemoryInbox:
             for update_id in completed:
                 self._completed.pop(update_id, None)
         return {"pending": len(pending), "completed": len(completed)}
+
+
+class ReplyCache:
+    """Small in-process stash of generated replies for storage-outage recovery."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._entries: dict[int, tuple[int, str, int]] = {}
+
+    def get(self, update_id: int) -> tuple[str, int] | None:
+        with self._lock:
+            entry = self._entries.get(update_id)
+            if entry is None:
+                return None
+            return entry[1], entry[2]
+
+    def set(self, update_id: int, user_id: int, reply: str, index: int) -> None:
+        with self._lock:
+            self._entries[update_id] = (user_id, reply, index)
+
+    def pop(self, update_id: int) -> None:
+        with self._lock:
+            self._entries.pop(update_id, None)
+
+    def evict_user(self, user_id: int) -> None:
+        with self._lock:
+            for update_id in [
+                key for key, (owner, _reply, _index) in self._entries.items() if owner == user_id
+            ]:
+                self._entries.pop(update_id, None)
+
+    def retain(self, update_ids: set[int]) -> None:
+        with self._lock:
+            for update_id in list(self._entries):
+                if update_id not in update_ids:
+                    self._entries.pop(update_id, None)

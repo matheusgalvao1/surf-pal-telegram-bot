@@ -27,9 +27,9 @@ from aiogram.types import BotCommand, Message, TelegramObject
 from .agent import AgentRuntime, BusyError, QuotaExceeded, TurnRejected
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
-from .inbox import InboxPersistenceError, PendingInbox
+from .inbox import InboxPersistenceError, PendingInbox, ReplyCache
 from .users import LimitDecision, UserRecord, UserStore
-from .webhook import WEBHOOK_PATH, run_webhook
+from .webhook import WEBHOOK_PATH, DeliveryDeferred, run_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -253,13 +253,14 @@ def build_dispatcher(
     runtime: AgentRuntime,
     store: UserStore,
     inbox: PendingInbox | None = None,
+    reply_cache: ReplyCache | None = None,
 ) -> Dispatcher:
     dispatcher = Dispatcher()
     dispatcher.message.outer_middleware(PrivateChatMiddleware())
     router = Router(name="surf-pal")
     turn_locks: dict[int, asyncio.Lock] = {}
     turn_inflight: dict[int, int] = {}
-    memory_replies: dict[int, tuple[str, int]] = {}
+    replies = reply_cache or ReplyCache()
 
     def turn_lock(user_id: int) -> asyncio.Lock:
         return turn_locks.setdefault(user_id, asyncio.Lock())
@@ -346,6 +347,7 @@ def build_dispatcher(
                             message_id,
                         )
                         return
+                    replies.evict_user(user_id)
                     if inbox is not None:
                         await asyncio.to_thread(
                             inbox.delete_user_pending,
@@ -447,12 +449,17 @@ def build_dispatcher(
 
         saved_reply: str | None = None
         next_chunk = 0
-        if update_id is not None and update_id in memory_replies:
-            saved_reply, next_chunk = memory_replies[update_id]
+        cached = replies.get(update_id) if update_id is not None else None
+        if cached is not None:
+            saved_reply, next_chunk = cached
         elif inbox is not None and update_id is not None:
             saved_reply, next_chunk = await _persist_inbox(lambda: inbox.delivery_state(update_id))
+            if saved_reply is not None:
+                replies.set(update_id, record.user_id, saved_reply, next_chunk)
         if saved_reply is not None and inbox is not None and update_id is not None:
             await _persist_inbox(lambda: inbox.save_reply(update_id, saved_reply))
+            # Commit any progress recovered from in-process memory before resuming.
+            await _persist_inbox(lambda: inbox.advance_delivery(update_id, next_chunk))
 
         text = message.text or ""
 
@@ -527,14 +534,14 @@ def build_dispatcher(
             if not answer:
                 answer = "I couldn't put an answer together from that. Try rephrasing?"
             if update_id is not None:
-                memory_replies[update_id] = (answer, 0)
+                replies.set(update_id, record.user_id, answer, 0)
             if inbox is not None and update_id is not None:
                 await _persist_inbox(lambda: inbox.save_reply(update_id, answer))
                 next_chunk = 0
 
         async def mark_chunk_sent(index: int) -> None:
             if update_id is not None:
-                memory_replies[update_id] = (answer, index)
+                replies.set(update_id, record.user_id, answer, index)
             if inbox is not None and update_id is not None:
                 await _persist_inbox(lambda: inbox.advance_delivery(update_id, index))
 
@@ -545,7 +552,7 @@ def build_dispatcher(
             progress=mark_chunk_sent,
         )
         if update_id is not None:
-            memory_replies.pop(update_id, None)
+            replies.pop(update_id)
 
     @router.message(F.text)
     async def on_text(message: Message, bot: Bot, update_id: int | None = None) -> None:
@@ -560,10 +567,24 @@ def build_dispatcher(
                 f"{settings.max_input_chars} characters.",
             )
             return
+        has_saved_reply = False
+        if update_id is not None:
+            if replies.get(update_id) is not None:
+                has_saved_reply = True
+            elif inbox is not None:
+                persisted_reply, _ = await _persist_inbox(lambda: inbox.delivery_state(update_id))
+                has_saved_reply = persisted_reply is not None
         try:
             async with turn_slot(record.user_id):
                 await process_turn(record, message, bot, update_id)
         except BusyError as exc:
+            if has_saved_reply:
+                logger.info(
+                    "deferring saved reply delivery user_id=%s update_id=%s",
+                    record.user_id,
+                    update_id,
+                )
+                raise DeliveryDeferred("user busy") from None
             logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
             if exc.reason == "user":
                 answer = (
@@ -721,7 +742,14 @@ async def run(settings: Settings) -> None:
             link_preview_is_disabled=True,
         ),
     )
-    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)
+    reply_cache = ReplyCache()
+    dispatcher = build_dispatcher(
+        settings,
+        runtime,
+        store,
+        inbox=inbox,
+        reply_cache=reply_cache,
+    )
 
     async def register_commands() -> None:
         await asyncio.wait_for(
@@ -766,6 +794,7 @@ async def run(settings: Settings) -> None:
                 max_pending_updates=settings.max_pending_updates,
                 max_delivery_attempts=settings.max_update_delivery_attempts,
                 inbox=inbox,
+                reply_cache=reply_cache,
                 on_listening=register_commands,
                 on_ready=boot_complete,
             )

@@ -21,7 +21,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, Telegra
 from aiogram.types import Update
 from aiohttp import ClientSession, ClientTimeout, web
 
-from .inbox import InboxPersistenceError, MemoryInbox, PendingInbox
+from .inbox import InboxPersistenceError, MemoryInbox, PendingInbox, ReplyCache
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,11 @@ SHUTDOWN_GRACE_SECONDS = 115.0
 TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 #: Backoff before retrying a pending update after a transient delivery error.
 RETRY_BACKOFF_SECONDS = 5.0
+
+
+class DeliveryDeferred(RuntimeError):
+    """Delivery could not proceed yet; retry later without spending a model turn."""
+
 
 TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("tasks", set)
 ACCEPTING_KEY: web.AppKey[list[bool]] = web.AppKey("accepting", list)
@@ -95,6 +100,7 @@ def build_app(
     max_pending_updates: int = 1000,
     max_delivery_attempts: int = 5,
     inbox: PendingInbox | MemoryInbox | None = None,
+    reply_cache: ReplyCache | None = None,
 ) -> web.Application:
     """An aiohttp app backed by one bounded inbox consumer."""
     queue: PendingInbox | MemoryInbox = inbox or MemoryInbox()
@@ -103,6 +109,7 @@ def build_app(
     retry_pending = [False]
     wake = asyncio.Event()
     inflight: dict[int, asyncio.Task[None]] = {}
+    fallback_until: dict[int, float] = {}
     consumer_task: asyncio.Task[None] | None = None
 
     async def health(_request: web.Request) -> web.Response:
@@ -123,11 +130,9 @@ def build_app(
         except (TelegramNetworkError, TelegramServerError) as exc:
             logger.warning("retryable Telegram error update_id=%s: %s", update.update_id, exc)
             return "retry", RETRY_BACKOFF_SECONDS
-        except InboxPersistenceError as exc:
-            logger.warning(
-                "retryable inbox persistence error update_id=%s: %s", update.update_id, exc
-            )
-            return "storage", RETRY_BACKOFF_SECONDS
+        except (InboxPersistenceError, DeliveryDeferred) as exc:
+            logger.warning("deferred delivery update_id=%s: %s", update.update_id, exc)
+            return "defer", RETRY_BACKOFF_SECONDS
         except Exception:
             logger.exception("failed to handle update_id=%s", update.update_id)
             return "done", 0.0
@@ -141,6 +146,8 @@ def build_app(
             if outcome == "done":
                 try:
                     await asyncio.to_thread(queue.complete, update_id)
+                    if reply_cache is not None:
+                        reply_cache.pop(update_id)
                 except Exception:
                     logger.exception("could not complete pending update_id=%s", update_id)
                     with contextlib.suppress(Exception):
@@ -150,9 +157,18 @@ def build_app(
                             RETRY_BACKOFF_SECONDS,
                             max_delivery_attempts,
                         )
-            elif outcome == "storage":
-                if not await asyncio.to_thread(queue.defer, update_id, delay):
-                    logger.info("storage-failed update_id=%s vanished from inbox", update_id)
+            elif outcome == "defer":
+                try:
+                    deferred = await asyncio.to_thread(queue.defer, update_id, delay)
+                except Exception:
+                    logger.exception("could not persist retry deadline update_id=%s", update_id)
+                    deferred = False
+                if deferred:
+                    fallback_until.pop(update_id, None)
+                else:
+                    fallback_until[update_id] = asyncio.get_running_loop().time() + max(
+                        delay, RETRY_BACKOFF_SECONDS
+                    )
             else:
                 scheduled = await asyncio.to_thread(
                     queue.schedule_retry, update_id, delay, max_delivery_attempts
@@ -164,6 +180,8 @@ def build_app(
                     )
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(queue.complete, update_id)
+                        if reply_cache is not None:
+                            reply_cache.pop(update_id)
         finally:
             inflight.pop(update_id, None)
             if accepting[0]:
@@ -178,11 +196,25 @@ def build_app(
                 logger.exception("could not read pending inbox")
                 items = []
             now = datetime.now(UTC)
+            loop_now = asyncio.get_running_loop().time()
+            pending_ids = {item.update_id for item in items}
+            if reply_cache is not None:
+                reply_cache.retain(pending_ids)
+            for stale_id in list(fallback_until):
+                if stale_id not in pending_ids:
+                    fallback_until.pop(stale_id, None)
             future_wait: float | None = None
             for item in items:
                 if len(inflight) >= max_pending_updates:
                     break
                 if item.update_id in inflight:
+                    continue
+                memory_due = fallback_until.get(item.update_id, 0.0)
+                if memory_due > loop_now:
+                    memory_wait = memory_due - loop_now
+                    future_wait = (
+                        memory_wait if future_wait is None else min(future_wait, memory_wait)
+                    )
                     continue
                 if item.next_attempt_at is not None:
                     try:
@@ -320,6 +352,7 @@ async def run_webhook(
     max_pending_updates: int = 1000,
     max_delivery_attempts: int = 5,
     inbox: PendingInbox | MemoryInbox | None = None,
+    reply_cache: ReplyCache | None = None,
     on_listening: Callable[[], Awaitable[None]] | None = None,
     on_ready: Callable[[], None] | None = None,
 ) -> None:
@@ -336,6 +369,7 @@ async def run_webhook(
         max_pending_updates=max_pending_updates,
         max_delivery_attempts=max_delivery_attempts,
         inbox=inbox,
+        reply_cache=reply_cache,
     )
     tasks = app[TASKS_KEY]
     accepting = app[ACCEPTING_KEY]
