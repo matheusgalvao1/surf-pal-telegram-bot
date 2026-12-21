@@ -13,6 +13,7 @@ import contextlib
 import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from aiogram import Bot, Dispatcher
@@ -45,6 +46,7 @@ RETRY_BACKOFF_SECONDS = 5.0
 
 TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("tasks", set)
 ACCEPTING_KEY: web.AppKey[list[bool]] = web.AppKey("accepting", list)
+RETRY_PENDING_KEY: web.AppKey[list[bool]] = web.AppKey("retry_pending", list)
 
 
 class RecentUpdates:
@@ -67,8 +69,8 @@ class RecentUpdates:
         return True
 
 
-def private_message_owner(update: Update) -> int | None:
-    """Sender id for a private text/command update, or None to ignore it."""
+def private_message_context(update: Update) -> tuple[int, int] | None:
+    """Return (owner/chat id, message id) for a private update, else None."""
     message = update.message
     if message is None:
         return None
@@ -76,10 +78,13 @@ def private_message_owner(update: Update) -> int | None:
     if getattr(chat, "type", None) != "private":
         return None
     user = message.from_user
-    if user is not None and getattr(user, "id", None) is not None:
-        return int(user.id)
-    chat_id = getattr(chat, "id", None)
-    return int(chat_id) if chat_id is not None else None
+    owner = getattr(user, "id", None) if user is not None else None
+    if owner is None:
+        owner = getattr(chat, "id", None)
+    message_id = getattr(message, "message_id", None)
+    if owner is None or message_id is None:
+        return None
+    return int(owner), int(message_id)
 
 
 def build_app(
@@ -88,15 +93,16 @@ def build_app(
     secret: str,
     *,
     max_pending_updates: int = 1000,
+    max_delivery_attempts: int = 5,
     inbox: PendingInbox | MemoryInbox | None = None,
 ) -> web.Application:
     """An aiohttp app backed by one bounded inbox consumer."""
     queue: PendingInbox | MemoryInbox = inbox or MemoryInbox()
     tasks: set[asyncio.Task[Any]] = set()
     accepting = [True]
+    retry_pending = [False]
     wake = asyncio.Event()
     inflight: dict[int, asyncio.Task[None]] = {}
-    deferred_until: dict[int, float] = {}
     consumer_task: asyncio.Task[None] | None = None
 
     async def health(_request: web.Request) -> web.Response:
@@ -130,14 +136,26 @@ def build_app(
             if outcome == "done":
                 try:
                     await asyncio.to_thread(queue.complete, update_id)
-                    deferred_until.pop(update_id, None)
                 except Exception:
                     logger.exception("could not complete pending update_id=%s", update_id)
-                    deferred_until[update_id] = (
-                        asyncio.get_running_loop().time() + RETRY_BACKOFF_SECONDS
-                    )
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            queue.schedule_retry,
+                            update_id,
+                            RETRY_BACKOFF_SECONDS,
+                            max_delivery_attempts,
+                        )
             else:
-                deferred_until[update_id] = asyncio.get_running_loop().time() + delay
+                scheduled = await asyncio.to_thread(
+                    queue.schedule_retry, update_id, delay, max_delivery_attempts
+                )
+                if not scheduled:
+                    logger.error(
+                        "update_id=%s exhausted delivery attempts or vanished; dropping",
+                        update_id,
+                    )
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(queue.complete, update_id)
         finally:
             inflight.pop(update_id, None)
             if accepting[0]:
@@ -151,34 +169,45 @@ def build_app(
             except Exception:
                 logger.exception("could not read pending inbox")
                 items = []
-            now = asyncio.get_running_loop().time()
-            for update_id, payload, _user_id in items:
+            now = datetime.now(UTC)
+            future_wait: float | None = None
+            for item in items:
                 if len(inflight) >= max_pending_updates:
                     break
-                if update_id in inflight:
+                if item.update_id in inflight:
                     continue
-                if deferred_until.get(update_id, 0.0) > now:
-                    continue
+                if item.next_attempt_at is not None:
+                    try:
+                        due = datetime.fromisoformat(item.next_attempt_at)
+                    except ValueError:
+                        due = None
+                    if due is not None:
+                        wait_seconds = (due - now).total_seconds()
+                        if wait_seconds > 0:
+                            future_wait = (
+                                wait_seconds
+                                if future_wait is None
+                                else min(future_wait, wait_seconds)
+                            )
+                            continue
                 try:
-                    update = Update.model_validate_json(payload)
+                    update = Update.model_validate_json(item.payload)
                 except ValueError:
-                    logger.error("dropping unreadable pending update_id=%s", update_id)
+                    logger.error("dropping unreadable pending update_id=%s", item.update_id)
                     with contextlib.suppress(Exception):
-                        await asyncio.to_thread(queue.complete, update_id)
+                        await asyncio.to_thread(queue.complete, item.update_id)
                     continue
-                if update.update_id != update_id or private_message_owner(update) is None:
+                if update.update_id != item.update_id or private_message_context(update) is None:
                     with contextlib.suppress(Exception):
-                        await asyncio.to_thread(queue.complete, update_id)
+                        await asyncio.to_thread(queue.complete, item.update_id)
                     continue
-                task = asyncio.create_task(run_one(update_id, update))
-                inflight[update_id] = task
+                task = asyncio.create_task(run_one(item.update_id, update))
+                inflight[item.update_id] = task
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
 
-            timeout = 1.0
-            if deferred_until:
-                next_at = min(deferred_until.values())
-                timeout = max(0.0, min(timeout, next_at - asyncio.get_running_loop().time()))
+            retry_pending[0] = future_wait is not None and accepting[0]
+            timeout = 1.0 if future_wait is None else max(0.0, min(1.0, future_wait))
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=timeout)
 
@@ -210,16 +239,18 @@ def build_app(
         if not accepting[0]:
             return web.Response(status=503, headers={"Retry-After": "5"})
 
-        owner = private_message_owner(update)
-        if owner is None:
+        context = private_message_context(update)
+        if context is None:
             logger.info("ignored non-private/unsupported update_id=%s", update.update_id)
             return web.json_response({"ok": True})
+        owner, message_id = context
         try:
             outcome = await asyncio.to_thread(
                 queue.accept,
                 update.update_id,
                 update.model_dump_json(),
                 user_id=owner,
+                message_id=message_id,
                 max_pending=max_pending_updates,
             )
         except Exception:
@@ -239,13 +270,18 @@ def build_app(
     app.router.add_post(WEBHOOK_PATH, handle)
     app[TASKS_KEY] = tasks
     app[ACCEPTING_KEY] = accepting
+    app[RETRY_PENDING_KEY] = retry_pending
     app.on_startup.append(start_consumer)
     app.on_cleanup.append(stop_consumer)
     return app
 
 
-async def _keep_awake(url: str, tasks: set[asyncio.Task[Any]]) -> None:
-    """Hit our own health endpoint while a turn is running.
+async def _keep_awake(
+    url: str,
+    tasks: set[asyncio.Task[Any]],
+    retry_pending: list[bool] | None = None,
+) -> None:
+    """Hit our own health endpoint while a turn or retry is pending.
 
     Fly decides a machine is idle from proxy traffic, and the reply is being
     written after the proxy already got its 200. One request per
@@ -253,7 +289,8 @@ async def _keep_awake(url: str, tasks: set[asyncio.Task[Any]]) -> None:
     """
     async with ClientSession(timeout=ClientTimeout(total=5)) as session:
         while True:
-            if not tasks:
+            waiting_retry = bool(retry_pending and retry_pending[0])
+            if not tasks and not waiting_retry:
                 await asyncio.sleep(IDLE_TICK_SECONDS)
                 continue
             with contextlib.suppress(Exception):
@@ -273,6 +310,7 @@ async def run_webhook(
     port: int = 8080,
     keep_awake: bool = True,
     max_pending_updates: int = 1000,
+    max_delivery_attempts: int = 5,
     inbox: PendingInbox | MemoryInbox | None = None,
     on_listening: Callable[[], Awaitable[None]] | None = None,
     on_ready: Callable[[], None] | None = None,
@@ -288,12 +326,20 @@ async def run_webhook(
         dispatcher,
         secret,
         max_pending_updates=max_pending_updates,
+        max_delivery_attempts=max_delivery_attempts,
         inbox=inbox,
     )
     tasks = app[TASKS_KEY]
     accepting = app[ACCEPTING_KEY]
+    retry_pending = app[RETRY_PENDING_KEY]
     pinger = (
-        asyncio.create_task(_keep_awake(f"{url.removesuffix(WEBHOOK_PATH)}{HEALTH_PATH}", tasks))
+        asyncio.create_task(
+            _keep_awake(
+                f"{url.removesuffix(WEBHOOK_PATH)}{HEALTH_PATH}",
+                tasks,
+                retry_pending,
+            )
+        )
         if keep_awake
         else None
     )

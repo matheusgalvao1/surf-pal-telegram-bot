@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS update_quotas (
-    update_id INTEGER PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS turn_quotas (
+    quota_key TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
     day TEXT NOT NULL,
     allowed INTEGER NOT NULL,
@@ -54,9 +54,16 @@ CREATE TABLE IF NOT EXISTS update_quotas (
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS deleted_updates (
-    user_id INTEGER PRIMARY KEY,
-    through_update_id INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS deleted_messages (
+    chat_id INTEGER PRIMARY KEY,
+    through_message_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delete_commands (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    completed_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
 );
 """
 
@@ -211,7 +218,7 @@ class UserStore:
         burst_window_seconds: float = 60.0,
         now: datetime | None = None,
         allow_blocked: bool = False,
-        update_id: int | None = None,
+        quota_key: str | None = None,
     ) -> LimitDecision:
         """Atomically check limits and count one accepted message.
 
@@ -235,13 +242,13 @@ class UserStore:
                     return LimitDecision(False, "blocked")
             current = now or datetime.now(UTC)
             day = current.date().isoformat()
-            if update_id is not None:
+            if quota_key is not None:
                 prior = conn.execute(
                     """
                     SELECT allowed, reason, retry_after_seconds
-                    FROM update_quotas WHERE update_id = ?
+                    FROM turn_quotas WHERE quota_key = ?
                     """,
-                    (update_id,),
+                    (quota_key,),
                 ).fetchone()
                 if prior is not None:
                     conn.commit()
@@ -252,16 +259,16 @@ class UserStore:
                     )
 
             def remember(decision: LimitDecision) -> None:
-                if update_id is None:
+                if quota_key is None:
                     return
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO update_quotas
-                        (update_id, user_id, day, allowed, reason, retry_after_seconds, created_at)
+                    INSERT OR REPLACE INTO turn_quotas
+                        (quota_key, user_id, day, allowed, reason, retry_after_seconds, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        update_id,
+                        quota_key,
                         user_id,
                         day,
                         int(decision.allowed),
@@ -356,22 +363,22 @@ class UserStore:
         finally:
             conn.close()
 
-    def mark_delete_cutoff(self, user_id: int, through_update_id: int | None) -> None:
-        """Invalidate queued turns older than this /delete before data removal."""
-        if through_update_id is None:
+    def mark_delete_cutoff(self, chat_id: int, through_message_id: int | None) -> None:
+        """Invalidate queued turns at or before this /delete message id."""
+        if through_message_id is None:
             return
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO deleted_updates (user_id, through_update_id)
+                INSERT INTO deleted_messages (chat_id, through_message_id)
                 VALUES (?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    through_update_id = MAX(through_update_id, excluded.through_update_id)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    through_message_id = MAX(through_message_id, excluded.through_message_id)
                 """,
-                (user_id, through_update_id),
+                (chat_id, through_message_id),
             )
 
-    def mark_deleted(self, user_id: int, *, through_update_id: int | None = None) -> None:
+    def mark_deleted(self, user_id: int) -> None:
         """Remember that the user cleared their content; keep usage counters."""
         now = _now()
         with self._connect() as conn:
@@ -385,18 +392,35 @@ class UserStore:
                 """,
                 (user_id, now, now, now),
             )
-        self.mark_delete_cutoff(user_id, through_update_id)
 
-    def is_update_obsolete(self, user_id: int, update_id: int | None) -> bool:
-        """True when an update predates this user's latest /delete."""
-        if update_id is None:
+    def is_message_obsolete(self, chat_id: int, message_id: int | None) -> bool:
+        """True when a message predates this chat's latest /delete."""
+        if message_id is None:
             return False
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT through_update_id FROM deleted_updates WHERE user_id = ?",
-                (user_id,),
+                "SELECT through_message_id FROM deleted_messages WHERE chat_id = ?",
+                (chat_id,),
             ).fetchone()
-        return row is not None and update_id <= int(row["through_update_id"])
+        return row is not None and message_id <= int(row["through_message_id"])
+
+    def delete_already_completed(self, chat_id: int, message_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM delete_commands WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+        return row is not None
+
+    def record_delete_completed(self, chat_id: int, message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO delete_commands (chat_id, message_id, completed_at)
+                VALUES (?, ?, ?)
+                """,
+                (chat_id, message_id, _now()),
+            )
 
     def prune_data(
         self,
@@ -417,7 +441,7 @@ class UserStore:
         with self._connect() as conn:
             usage = conn.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff_date,)).rowcount
             conn.execute("DELETE FROM rate_limits WHERE updated_at < ?", (cutoff_iso,))
-            conn.execute("DELETE FROM update_quotas WHERE created_at < ?", (cutoff_iso,))
+            conn.execute("DELETE FROM turn_quotas WHERE created_at < ?", (cutoff_iso,))
             users = conn.execute(
                 "DELETE FROM users WHERE updated_at < ? AND blocked_at IS NULL",
                 (cutoff_iso,),

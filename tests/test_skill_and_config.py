@@ -211,5 +211,7 @@ def test_open_use_defaults_cap_history_and_turns() -> None:
     assert settings.max_queued_per_user == 1
     assert settings.max_input_chars == 2000
     assert settings.max_pending_updates == 50
+    assert settings.inbox_retention_hours == 24
+    assert settings.max_update_delivery_attempts == 5
     assert settings.surf_pal_daily_call_budget == 9000
     assert settings.mcp_env()["SURF_PAL_DAILY_CALL_BUDGET"] == "9000"

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from surf_pal_bot.inbox import MemoryInbox
 from surf_pal_bot.webhook import (
     HEALTH_PATH,
     WEBHOOK_PATH,
@@ -275,54 +276,16 @@ async def test_shutdown_flag_rejects_new_updates_with_retryable_status() -> None
         await client.close()
 
 
-class FakeInbox:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.pending_rows: dict[int, tuple[str, int | None]] = {}
-        self.completed: set[int] = set()
-
-    def accept(
-        self,
-        update_id: int,
-        payload: str,
-        *,
-        user_id: int | None = None,
-        max_pending: int | None = None,
-    ) -> str:
+class FakeInbox(MemoryInbox):
+    @property
+    def pending_rows(self) -> dict[int, str]:
         with self._lock:
-            if update_id in self.pending_rows or update_id in self.completed:
-                return "duplicate"
-            if max_pending is not None and len(self.pending_rows) >= max_pending:
-                return "full"
-            self.pending_rows[update_id] = (payload, user_id)
-            return "accepted"
+            return {uid: str(record["payload"]) for uid, record in self._pending.items()}
 
-    def pending(self, limit: int | None = None) -> list[tuple[int, str, int | None]]:
+    @property
+    def completed(self) -> set[int]:
         with self._lock:
-            rows = sorted(self.pending_rows.items())
-            if limit is not None:
-                rows = rows[:limit]
-            return [(update_id, payload, user_id) for update_id, (payload, user_id) in rows]
-
-    def complete(self, update_id: int) -> None:
-        with self._lock:
-            self.pending_rows.pop(update_id, None)
-            self.completed.add(update_id)
-
-    def delete_user_pending(self, user_id: int, *, through_update_id: int | None = None) -> int:
-        with self._lock:
-            doomed = [
-                update_id
-                for update_id, (_payload, owner) in self.pending_rows.items()
-                if owner == user_id
-                and (through_update_id is None or update_id <= through_update_id)
-            ]
-            for update_id in doomed:
-                self.pending_rows.pop(update_id, None)
-            return len(doomed)
-
-    def prune_old(self, max_age_hours: int) -> dict[str, int]:
-        return {"pending": 0, "completed": 0}
+            return set(self._completed)
 
 
 def _update_json(update_id: int) -> str:
@@ -426,7 +389,7 @@ async def test_group_update_is_discarded_before_persistence() -> None:
 
 async def test_pending_update_is_replayed_on_startup() -> None:
     inbox = FakeInbox()
-    inbox.pending_rows[9] = (_update_json(9), 1)
+    inbox.accept(9, _update_json(9), user_id=1, message_id=9)
     dispatcher = FakeDispatcher()
     app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
     client = await _client(app)
@@ -458,7 +421,7 @@ async def test_replay_backlog_is_scheduled_within_capacity() -> None:
 
     inbox = FakeInbox()
     for update_id in (1, 2, 3):
-        inbox.pending_rows[update_id] = (_update_json(update_id), 1)
+        inbox.accept(update_id, _update_json(update_id), user_id=1, message_id=update_id)
     dispatcher = ControlledDispatcher()
     app = build_app(
         FakeBot(),

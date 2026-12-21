@@ -2,22 +2,31 @@
 
 The webhook persists an update before acknowledging it, then a single bounded
 consumer schedules background processing. Interrupted or transiently failed
-updates stay pending and are retried; completed ids are remembered for the
-Telegram redelivery window so retries are not dispatched twice.
+updates stay pending and are retried, while persisted replies and per-chunk
+delivery progress prevent rerunning a completed model turn when a Telegram send
+fails.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_updates (
     update_id INTEGER PRIMARY KEY,
     payload TEXT NOT NULL,
     user_id INTEGER,
+    message_id INTEGER,
+    reply TEXT,
+    delivery_index INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
     received_at TEXT NOT NULL
 );
 
@@ -28,8 +37,35 @@ CREATE TABLE IF NOT EXISTS completed_updates (
 """
 
 
+@dataclass(frozen=True)
+class PendingUpdate:
+    update_id: int
+    payload: str
+    user_id: int | None
+    message_id: int | None
+    next_attempt_at: str | None
+
+
 def _cutoff(now: datetime, max_age_hours: int) -> str:
     return (now - timedelta(hours=max_age_hours)).isoformat()
+
+
+def _owner_from_payload(payload: str) -> tuple[int | None, int | None]:
+    try:
+        document = json.loads(payload)
+        message = document.get("message") if isinstance(document, dict) else None
+        if not isinstance(message, dict):
+            return None, None
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+        owner = sender.get("id", chat.get("id"))
+        message_id = message.get("message_id")
+        return (
+            int(owner) if isinstance(owner, int) else None,
+            int(message_id) if isinstance(message_id, int) else None,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, None
 
 
 class PendingInbox:
@@ -38,12 +74,53 @@ class PendingInbox:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            self._upgrade_schema(conn)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
+
+    @staticmethod
+    def _upgrade_schema(conn: sqlite3.Connection) -> None:
+        """Upgrade an inbox table created by an earlier revision in place."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(pending_updates)")}
+            additions = {
+                "user_id": "INTEGER",
+                "message_id": "INTEGER",
+                "reply": "TEXT",
+                "delivery_index": "INTEGER NOT NULL DEFAULT 0",
+                "attempts": "INTEGER NOT NULL DEFAULT 0",
+                "next_attempt_at": "TEXT",
+            }
+            for column, ddl in additions.items():
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE pending_updates ADD COLUMN {column} {ddl}")
+            if "received_at" not in columns:
+                conn.execute("ALTER TABLE pending_updates ADD COLUMN received_at TEXT")
+                conn.execute(
+                    "UPDATE pending_updates SET received_at = ? WHERE received_at IS NULL",
+                    (datetime.now(UTC).isoformat(),),
+                )
+            rows = conn.execute(
+                "SELECT update_id, payload FROM pending_updates "
+                "WHERE user_id IS NULL OR message_id IS NULL"
+            ).fetchall()
+            for update_id, payload in rows:
+                owner, message_id = _owner_from_payload(str(payload))
+                conn.execute(
+                    "UPDATE pending_updates SET user_id = COALESCE(user_id, ?), "
+                    "message_id = COALESCE(message_id, ?) WHERE update_id = ?",
+                    (owner, message_id, int(update_id)),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def accept(
         self,
@@ -51,6 +128,7 @@ class PendingInbox:
         payload: str,
         *,
         user_id: int | None = None,
+        message_id: int | None = None,
         max_pending: int | None = None,
     ) -> str:
         """Atomically accept an update: accepted, duplicate, or full."""
@@ -74,24 +152,35 @@ class PendingInbox:
                     return "full"
             conn.execute(
                 """
-                INSERT INTO pending_updates (update_id, payload, user_id, received_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO pending_updates
+                    (update_id, payload, user_id, message_id, received_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (update_id, payload, user_id, now),
+                (update_id, payload, user_id, message_id, now),
             )
             conn.commit()
             return "accepted"
 
-    def pending(self, limit: int | None = None) -> list[tuple[int, str, int | None]]:
+    def pending(self, limit: int | None = None) -> list[PendingUpdate]:
         with self._connect() as conn:
-            query = "SELECT update_id, payload, user_id FROM pending_updates ORDER BY update_id"
+            query = (
+                "SELECT update_id, payload, user_id, message_id, next_attempt_at "
+                "FROM pending_updates ORDER BY update_id"
+            )
             params: tuple[int, ...] = ()
             if limit is not None:
                 query += " LIMIT ?"
                 params = (limit,)
             rows = conn.execute(query, params).fetchall()
         return [
-            (int(row[0]), str(row[1]), int(row[2]) if row[2] is not None else None) for row in rows
+            PendingUpdate(
+                update_id=int(row[0]),
+                payload=str(row[1]),
+                user_id=int(row[2]) if row[2] is not None else None,
+                message_id=int(row[3]) if row[3] is not None else None,
+                next_attempt_at=str(row[4]) if row[4] is not None else None,
+            )
+            for row in rows
         ]
 
     def complete(self, update_id: int) -> None:
@@ -107,17 +196,76 @@ class PendingInbox:
                 (update_id, now),
             )
 
-    def delete_user_pending(self, user_id: int, *, through_update_id: int | None = None) -> int:
+    def save_reply(self, update_id: int, reply: str) -> None:
+        """Persist a generated reply once; retries reuse it instead of the model."""
         with self._connect() as conn:
-            if through_update_id is None:
+            conn.execute(
+                """
+                UPDATE pending_updates
+                SET reply = COALESCE(reply, ?)
+                WHERE update_id = ?
+                """,
+                (reply, update_id),
+            )
+
+    def delivery_state(self, update_id: int) -> tuple[str | None, int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT reply, delivery_index FROM pending_updates WHERE update_id = ?",
+                (update_id,),
+            ).fetchone()
+        if row is None:
+            return None, 0
+        return (str(row[0]) if row[0] is not None else None, int(row[1] or 0))
+
+    def advance_delivery(self, update_id: int, next_index: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_updates SET delivery_index = MAX(delivery_index, ?) "
+                "WHERE update_id = ?",
+                (next_index, update_id),
+            )
+
+    def schedule_retry(self, update_id: int, delay_seconds: float, max_attempts: int) -> bool:
+        """Persist a retry deadline; return False when attempts are exhausted."""
+        now = datetime.now(UTC)
+        due = (now + timedelta(seconds=max(0.0, delay_seconds))).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT attempts FROM pending_updates WHERE update_id = ?", (update_id,)
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return False
+            attempts = int(row["attempts"] or 0) + 1
+            if max_attempts > 0 and attempts >= max_attempts:
+                conn.commit()
+                return False
+            conn.execute(
+                "UPDATE pending_updates SET attempts = ?, next_attempt_at = ? WHERE update_id = ?",
+                (attempts, due, update_id),
+            )
+            conn.commit()
+            return True
+
+    def delete_user_pending(
+        self,
+        user_id: int,
+        *,
+        before_message_id: int | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            if before_message_id is None:
                 cursor = conn.execute("DELETE FROM pending_updates WHERE user_id = ?", (user_id,))
             else:
                 cursor = conn.execute(
                     """
                     DELETE FROM pending_updates
-                    WHERE user_id = ? AND update_id <= ?
+                    WHERE user_id = ?
+                      AND (message_id IS NULL OR message_id < ?)
                     """,
-                    (user_id, through_update_id),
+                    (user_id, before_message_id),
                 )
             return int(cursor.rowcount or 0)
 
@@ -140,7 +288,7 @@ class MemoryInbox:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._pending: dict[int, tuple[str, int | None, str]] = {}
+        self._pending: dict[int, dict[str, Any]] = {}
         self._completed: dict[int, str] = {}
 
     def accept(
@@ -149,6 +297,7 @@ class MemoryInbox:
         payload: str,
         *,
         user_id: int | None = None,
+        message_id: int | None = None,
         max_pending: int | None = None,
     ) -> str:
         with self._lock:
@@ -156,16 +305,32 @@ class MemoryInbox:
                 return "duplicate"
             if max_pending is not None and len(self._pending) >= max_pending:
                 return "full"
-            self._pending[update_id] = (payload, user_id, datetime.now(UTC).isoformat())
+            self._pending[update_id] = {
+                "payload": payload,
+                "user_id": user_id,
+                "message_id": message_id,
+                "reply": None,
+                "delivery_index": 0,
+                "attempts": 0,
+                "next_attempt_at": None,
+                "received_at": datetime.now(UTC).isoformat(),
+            }
             return "accepted"
 
-    def pending(self, limit: int | None = None) -> list[tuple[int, str, int | None]]:
+    def pending(self, limit: int | None = None) -> list[PendingUpdate]:
         with self._lock:
             items = sorted(self._pending.items())
             if limit is not None:
                 items = items[:limit]
             return [
-                (update_id, payload, user_id) for update_id, (payload, user_id, _received) in items
+                PendingUpdate(
+                    update_id=update_id,
+                    payload=str(record["payload"]),
+                    user_id=record["user_id"],
+                    message_id=record["message_id"],
+                    next_attempt_at=record["next_attempt_at"],
+                )
+                for update_id, record in items
             ]
 
     def complete(self, update_id: int) -> None:
@@ -173,13 +338,55 @@ class MemoryInbox:
             self._pending.pop(update_id, None)
             self._completed[update_id] = datetime.now(UTC).isoformat()
 
-    def delete_user_pending(self, user_id: int, *, through_update_id: int | None = None) -> int:
+    def save_reply(self, update_id: int, reply: str) -> None:
+        with self._lock:
+            record = self._pending.get(update_id)
+            if record is not None and record["reply"] is None:
+                record["reply"] = reply
+
+    def delivery_state(self, update_id: int) -> tuple[str | None, int]:
+        with self._lock:
+            record = self._pending.get(update_id)
+            if record is None:
+                return None, 0
+            return record["reply"], int(record["delivery_index"])
+
+    def advance_delivery(self, update_id: int, next_index: int) -> None:
+        with self._lock:
+            record = self._pending.get(update_id)
+            if record is not None:
+                record["delivery_index"] = max(int(record["delivery_index"]), next_index)
+
+    def schedule_retry(self, update_id: int, delay_seconds: float, max_attempts: int) -> bool:
+        with self._lock:
+            record = self._pending.get(update_id)
+            if record is None:
+                return False
+            attempts = int(record["attempts"]) + 1
+            if max_attempts > 0 and attempts >= max_attempts:
+                return False
+            record["attempts"] = attempts
+            record["next_attempt_at"] = (
+                datetime.now(UTC) + timedelta(seconds=max(0.0, delay_seconds))
+            ).isoformat()
+            return True
+
+    def delete_user_pending(
+        self,
+        user_id: int,
+        *,
+        before_message_id: int | None = None,
+    ) -> int:
         with self._lock:
             doomed = [
                 update_id
-                for update_id, (_payload, owner, _received) in self._pending.items()
-                if owner == user_id
-                and (through_update_id is None or update_id <= through_update_id)
+                for update_id, record in self._pending.items()
+                if record["user_id"] == user_id
+                and (
+                    before_message_id is None
+                    or record["message_id"] is None
+                    or int(record["message_id"]) < before_message_id
+                )
             ]
             for update_id in doomed:
                 self._pending.pop(update_id, None)
@@ -192,8 +399,8 @@ class MemoryInbox:
         with self._lock:
             pending = [
                 update_id
-                for update_id, (_payload, _owner, received) in self._pending.items()
-                if received < cutoff
+                for update_id, record in self._pending.items()
+                if str(record["received_at"]) < cutoff
             ]
             for update_id in pending:
                 self._pending.pop(update_id, None)

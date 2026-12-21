@@ -75,12 +75,19 @@ def _settings(tmp_path: Path, **overrides: Any) -> Settings:
     )
 
 
-def _update(update_id: int, user_id: int, text: str = "hi", chat_type: str = "private") -> Update:
+def _update(
+    update_id: int,
+    user_id: int,
+    text: str = "hi",
+    chat_type: str = "private",
+    *,
+    message_id: int | None = None,
+) -> Update:
     return Update.model_validate(
         {
             "update_id": update_id,
             "message": {
-                "message_id": update_id,
+                "message_id": update_id if message_id is None else message_id,
                 "date": 1_700_000_000,
                 "chat": {"id": user_id, "type": chat_type},
                 "from": {"id": user_id, "is_bot": False, "first_name": "Surfer"},
@@ -535,16 +542,157 @@ async def test_webhook_update_id_reaches_quota_charge(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pre_delete_update_cannot_recreate_deleted_history(tmp_path: Path) -> None:
+async def test_delete_cutoff_uses_message_id_in_webhook_and_polling(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     store = UserStore(settings.db_path)
-    store.mark_deleted(5, through_update_id=10)
+    store.mark_delete_cutoff(5, 10)
     runtime = FakeRuntime()
     dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
     bot = FakeBot()
 
-    await dispatcher.feed_update(bot, _update(9, 5, "old message"), update_id=9)
+    # Older queued message (polling path has no update_id): rejected.
+    await dispatcher.feed_update(bot, _update(9, 5, "old", message_id=9))
+    # Fresh message with a lower update_id (Telegram reset) must still run.
+    await dispatcher.feed_update(bot, _update(1, 5, "fresh", message_id=11))
 
-    assert runtime.answers == []
-    assert bot.texts == []
-    assert store.stats()["messages_today"] == 0
+    assert runtime.answers == [(5, "fresh")]
+    assert store.stats()["messages_today"] == 1
+
+
+@pytest.mark.asyncio
+async def test_send_failure_resumes_saved_reply_without_rerunning_model(tmp_path: Path) -> None:
+    from aiogram.exceptions import TelegramNetworkError
+
+    from surf_pal_bot.inbox import PendingInbox
+
+    class NetworkFailBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures = 1
+
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            if type(method).__name__ == "SendMessage" and self.failures:
+                self.failures -= 1
+                raise TelegramNetworkError(SimpleNamespace(), "network down")
+            return await super().__call__(method, request_timeout)
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    update = _update(3, 5, "hello", message_id=30)
+    inbox.accept(3, update.model_dump_json(), user_id=5, message_id=30)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = NetworkFailBot()
+
+    with pytest.raises(TelegramNetworkError):
+        await dispatcher.feed_update(bot, update, update_id=3)
+    assert len(runtime.answers) == 1
+    assert inbox.delivery_state(3) == ("Sweet waves.", 0)
+
+    await dispatcher.feed_update(bot, update, update_id=3)
+
+    assert len(runtime.answers) == 1
+    assert inbox.delivery_state(3) == ("Sweet waves.", 1)
+    assert "Sweet waves." in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_send_failure_resumes_remaining_chunks(tmp_path: Path) -> None:
+    from aiogram.exceptions import TelegramNetworkError
+
+    from surf_pal_bot.inbox import PendingInbox
+
+    class LongRuntime(FakeRuntime):
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
+            if prepare is not None:
+                await prepare()
+            self.answers.append((user_id, text))
+            return "a" * 4000
+
+    class FailOnSecondSendBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sends = 0
+
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            if type(method).__name__ == "SendMessage":
+                self.sends += 1
+                if self.sends == 2:
+                    raise TelegramNetworkError(SimpleNamespace(), "network down")
+            return await super().__call__(method, request_timeout)
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    update = _update(4, 5, "hello", message_id=40)
+    inbox.accept(4, update.model_dump_json(), user_id=5, message_id=40)
+    runtime = LongRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = FailOnSecondSendBot()
+
+    with pytest.raises(TelegramNetworkError):
+        await dispatcher.feed_update(bot, update, update_id=4)
+    assert inbox.delivery_state(4) == ("a" * 4000, 1)
+
+    await dispatcher.feed_update(bot, update, update_id=4)
+
+    assert len(runtime.answers) == 1
+    assert inbox.delivery_state(4) == ("a" * 4000, 2)
+    assert len([text for text in bot.texts if text]) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_completion_is_separate_from_confirmation_delivery(tmp_path: Path) -> None:
+    from aiogram.exceptions import TelegramNetworkError
+
+    class FailOnceBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures = 1
+
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            if type(method).__name__ == "SendMessage" and self.failures:
+                self.failures -= 1
+                raise TelegramNetworkError(SimpleNamespace(), "network down")
+            return await super().__call__(method, request_timeout)
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FailOnceBot()
+    update = _update(10, 5, "/delete", message_id=10)
+
+    with pytest.raises(TelegramNetworkError):
+        await dispatcher.feed_update(bot, update)
+    assert runtime.delete_calls == [5]
+    assert store.delete_already_completed(5, 10) is True
+
+    await dispatcher.feed_update(bot, update)
+
+    assert runtime.delete_calls == [5]
+    assert DELETE_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_delete_purges_only_older_pending_updates(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import PendingInbox
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    older = _update(8, 5, "old", message_id=8)
+    current = _update(10, 5, "/delete", message_id=10)
+    inbox.accept(8, older.model_dump_json(), user_id=5, message_id=8)
+    inbox.accept(10, current.model_dump_json(), user_id=5, message_id=10)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, current, update_id=10)
+
+    assert [row.update_id for row in inbox.pending()] == [10]
+    assert runtime.delete_calls == [5]
+    assert store.is_message_obsolete(5, 9) is True
+    assert store.is_message_obsolete(5, 11) is False

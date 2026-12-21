@@ -131,6 +131,8 @@ async def test_standalone_delete_removes_legacy_spots_for_only_authorized_user(
     await runtime.delete_user_data(5)
 
     assert not settings.spots_file.exists()
+
+
 @pytest.mark.asyncio
 async def test_turn_is_rejected_when_global_queue_is_full(tmp_path: Path) -> None:
     from surf_pal_bot.agent import BusyError

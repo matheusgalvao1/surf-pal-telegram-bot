@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     max_pending_updates: int = Field(default=50, ge=1)
     #: Discard pending/completed inbox records older than this (0 disables).
     inbox_retention_hours: int = Field(default=24, ge=0)
+    #: Maximum persisted delivery attempts per update before dropping it.
+    max_update_delivery_attempts: int = Field(default=5, ge=1)
     #: Messages of history sent to the model. Four messages per surf exchange,
     #: so 40 is about 10 exchanges. Every reply pays for the whole window; 100
     #: is ~35k tokens per reply, which is costly for open use.
