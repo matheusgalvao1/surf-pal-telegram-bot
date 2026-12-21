@@ -180,9 +180,14 @@ class AgentRuntime:
         self._remove_path(session_dir)
 
     def _clear_user_data(self, user_id: int) -> None:
-        self._clear_session(user_id)
-        profile_dir = self.settings.profiles_dir / str(int(user_id))
+        uid = int(user_id)
+        self._clear_session(uid)
+        profile_dir = self.settings.profiles_dir / str(uid)
         self._remove_path(profile_dir)
+        authorized = self.settings.admins | self.settings.allowlist
+        if authorized == {uid}:
+            # Standalone single-owner artifact still stores spots in the legacy file.
+            self._remove_path(self.settings.spots_file)
 
     def reset(self, user_id: int) -> None:
         """Synchronous compatibility wrapper for clearing one conversation."""
