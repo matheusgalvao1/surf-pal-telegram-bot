@@ -677,3 +677,70 @@ async def test_failed_defer_write_uses_bounded_memory_backoff(monkeypatch) -> No
         assert set(inbox.pending_rows) == {64}
     finally:
         await client.close()
+
+
+async def test_retry_write_failure_honors_telegram_deadline_without_spin(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from aiogram.exceptions import TelegramRetryAfter
+
+    class BrokenScheduleInbox(FakeInbox):
+        def schedule_retry(self, update_id: int, delay_seconds: float, max_attempts: int) -> bool:
+            raise OSError("disk locked")
+
+    class FloodDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            raise TelegramRetryAfter(SimpleNamespace(), "flood", retry_after=60)
+
+    inbox = BrokenScheduleInbox()
+    dispatcher = FloodDispatcher()
+    app = build_app(
+        FakeBot(),
+        dispatcher,
+        SECRET,
+        max_delivery_attempts=2,
+        inbox=inbox,  # type: ignore[arg-type]
+    )
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(65), headers=_headers())
+        assert response.status == 200
+        await asyncio.sleep(0.075)
+        assert dispatcher.calls == 1
+        assert set(inbox.pending_rows) == {65}
+    finally:
+        await client.close()
+
+
+async def test_failed_inbox_read_does_not_evict_reply_cache() -> None:
+    from surf_pal_bot.inbox import ReplyCache
+
+    class FailingReadInbox(FakeInbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_failed = asyncio.Event()
+            self.fail_reads = True
+
+        def pending(self, limit: int | None = None):
+            if self.fail_reads:
+                self.fail_reads = False
+                self.read_failed.set()
+                raise OSError("database is locked")
+            return super().pending(limit)
+
+    cache = ReplyCache()
+    cache.set(77, 5, 70, "saved reply", 0)
+    inbox = FailingReadInbox()
+    app = build_app(FakeBot(), FakeDispatcher(), SECRET, inbox=inbox, reply_cache=cache)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        await asyncio.wait_for(inbox.read_failed.wait(), timeout=2)
+        await asyncio.sleep(0.02)
+        assert cache.get(77) == ("saved reply", 0)
+    finally:
+        await client.close()

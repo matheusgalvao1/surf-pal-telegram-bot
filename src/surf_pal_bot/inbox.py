@@ -488,27 +488,36 @@ class ReplyCache:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._entries: dict[int, tuple[int, str, int]] = {}
+        self._entries: dict[int, tuple[int, int, str, int]] = {}
 
     def get(self, update_id: int) -> tuple[str, int] | None:
         with self._lock:
             entry = self._entries.get(update_id)
             if entry is None:
                 return None
-            return entry[1], entry[2]
+            return entry[2], entry[3]
 
-    def set(self, update_id: int, user_id: int, reply: str, index: int) -> None:
+    def set(
+        self,
+        update_id: int,
+        user_id: int,
+        message_id: int,
+        reply: str,
+        index: int,
+    ) -> None:
         with self._lock:
-            self._entries[update_id] = (user_id, reply, index)
+            self._entries[update_id] = (user_id, message_id, reply, index)
 
     def pop(self, update_id: int) -> None:
         with self._lock:
             self._entries.pop(update_id, None)
 
-    def evict_user(self, user_id: int) -> None:
+    def evict_before_message(self, user_id: int, message_id: int) -> None:
         with self._lock:
             for update_id in [
-                key for key, (owner, _reply, _index) in self._entries.items() if owner == user_id
+                key
+                for key, (owner, row_message_id, _reply, _index) in self._entries.items()
+                if owner == user_id and row_message_id < message_id
             ]:
                 self._entries.pop(update_id, None)
 

@@ -912,7 +912,7 @@ async def test_recovered_final_chunk_progress_is_persisted_before_resume(tmp_pat
     answer = "a" * 4000
     inbox.save_reply(15, answer)
     inbox.advance_delivery(15, 1)
-    cache.set(15, 5, answer, 2)  # both chunks already sent, progress write had failed
+    cache.set(15, 5, 150, answer, 2)  # both chunks already sent, progress write had failed
     runtime = FakeRuntime()
     dispatcher = build_dispatcher(
         settings,
@@ -986,7 +986,7 @@ async def test_delete_evicts_cached_reply(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     store = UserStore(settings.db_path)
     cache = ReplyCache()
-    cache.set(20, 5, "old failed reply", 1)
+    cache.set(20, 5, 20, "old failed reply", 1)
     runtime = FakeRuntime()
     dispatcher = build_dispatcher(settings, runtime, store, reply_cache=cache)  # type: ignore[arg-type]
     bot = FakeBot()
@@ -994,3 +994,22 @@ async def test_delete_evicts_cached_reply(tmp_path: Path) -> None:
     await dispatcher.feed_update(bot, _update(21, 5, "/delete", message_id=21))
 
     assert cache.get(20) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_evicts_only_older_cached_replies(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import ReplyCache
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    cache = ReplyCache()
+    cache.set(20, 5, 20, "old failed reply", 1)
+    cache.set(22, 5, 22, "newer pending reply", 0)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, reply_cache=cache)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(21, 5, "/delete", message_id=21))
+
+    assert cache.get(20) is None
+    assert cache.get(22) == ("newer pending reply", 0)

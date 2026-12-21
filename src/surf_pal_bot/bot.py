@@ -347,7 +347,7 @@ def build_dispatcher(
                             message_id,
                         )
                         return
-                    replies.evict_user(user_id)
+                    replies.evict_before_message(user_id, message_id)
                     if inbox is not None:
                         await asyncio.to_thread(
                             inbox.delete_user_pending,
@@ -455,7 +455,7 @@ def build_dispatcher(
         elif inbox is not None and update_id is not None:
             saved_reply, next_chunk = await _persist_inbox(lambda: inbox.delivery_state(update_id))
             if saved_reply is not None:
-                replies.set(update_id, record.user_id, saved_reply, next_chunk)
+                replies.set(update_id, record.user_id, message_id, saved_reply, next_chunk)
         if saved_reply is not None and inbox is not None and update_id is not None:
             await _persist_inbox(lambda: inbox.save_reply(update_id, saved_reply))
             # Commit any progress recovered from in-process memory before resuming.
@@ -534,14 +534,14 @@ def build_dispatcher(
             if not answer:
                 answer = "I couldn't put an answer together from that. Try rephrasing?"
             if update_id is not None:
-                replies.set(update_id, record.user_id, answer, 0)
+                replies.set(update_id, record.user_id, message_id, answer, 0)
             if inbox is not None and update_id is not None:
                 await _persist_inbox(lambda: inbox.save_reply(update_id, answer))
                 next_chunk = 0
 
         async def mark_chunk_sent(index: int) -> None:
             if update_id is not None:
-                replies.set(update_id, record.user_id, answer, index)
+                replies.set(update_id, record.user_id, message_id, answer, index)
             if inbox is not None and update_id is not None:
                 await _persist_inbox(lambda: inbox.advance_delivery(update_id, index))
 

@@ -170,18 +170,25 @@ def build_app(
                         delay, RETRY_BACKOFF_SECONDS
                     )
             else:
-                scheduled = await asyncio.to_thread(
-                    queue.schedule_retry, update_id, delay, max_delivery_attempts
-                )
-                if not scheduled:
-                    logger.error(
-                        "update_id=%s exhausted delivery attempts or vanished; dropping",
-                        update_id,
+                try:
+                    scheduled = await asyncio.to_thread(
+                        queue.schedule_retry, update_id, delay, max_delivery_attempts
                     )
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(queue.complete, update_id)
-                        if reply_cache is not None:
-                            reply_cache.pop(update_id)
+                except Exception:
+                    logger.exception("could not persist retry deadline update_id=%s", update_id)
+                    fallback_until[update_id] = asyncio.get_running_loop().time() + delay
+                else:
+                    if scheduled:
+                        fallback_until.pop(update_id, None)
+                    else:
+                        logger.error(
+                            "update_id=%s exhausted delivery attempts or vanished; dropping",
+                            update_id,
+                        )
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(queue.complete, update_id)
+                            if reply_cache is not None:
+                                reply_cache.pop(update_id)
         finally:
             inflight.pop(update_id, None)
             if accepting[0]:
@@ -190,19 +197,22 @@ def build_app(
     async def consume_pending() -> None:
         while accepting[0]:
             wake.clear()
+            read_ok = True
             try:
                 items = await asyncio.to_thread(queue.pending)
             except Exception:
                 logger.exception("could not read pending inbox")
                 items = []
+                read_ok = False
             now = datetime.now(UTC)
             loop_now = asyncio.get_running_loop().time()
-            pending_ids = {item.update_id for item in items}
-            if reply_cache is not None:
-                reply_cache.retain(pending_ids)
-            for stale_id in list(fallback_until):
-                if stale_id not in pending_ids:
-                    fallback_until.pop(stale_id, None)
+            if read_ok:
+                pending_ids = {item.update_id for item in items}
+                if reply_cache is not None:
+                    reply_cache.retain(pending_ids)
+                for stale_id in list(fallback_until):
+                    if stale_id not in pending_ids:
+                        fallback_until.pop(stale_id, None)
             future_wait: float | None = None
             for item in items:
                 if len(inflight) >= max_pending_updates:
@@ -247,7 +257,7 @@ def build_app(
                 task.add_done_callback(tasks.discard)
 
             retry_pending[0] = future_wait is not None and accepting[0]
-            timeout = 1.0 if future_wait is None else max(0.0, min(1.0, future_wait))
+            timeout = 1.0 if future_wait is None else max(0.0, future_wait)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=timeout)
 
