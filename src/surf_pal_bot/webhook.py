@@ -127,7 +127,7 @@ def build_app(
             logger.warning(
                 "retryable inbox persistence error update_id=%s: %s", update.update_id, exc
             )
-            return "retry", RETRY_BACKOFF_SECONDS
+            return "storage", RETRY_BACKOFF_SECONDS
         except Exception:
             logger.exception("failed to handle update_id=%s", update.update_id)
             return "done", 0.0
@@ -150,6 +150,9 @@ def build_app(
                             RETRY_BACKOFF_SECONDS,
                             max_delivery_attempts,
                         )
+            elif outcome == "storage":
+                if not await asyncio.to_thread(queue.defer, update_id, delay):
+                    logger.info("storage-failed update_id=%s vanished from inbox", update_id)
             else:
                 scheduled = await asyncio.to_thread(
                     queue.schedule_retry, update_id, delay, max_delivery_attempts

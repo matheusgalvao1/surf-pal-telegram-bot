@@ -597,3 +597,43 @@ async def test_shutdown_deadline_cancels_inflight_and_keeps_pending_update(monke
         if not server_task.done():
             server_task.cancel()
             await asyncio.gather(server_task, return_exceptions=True)
+
+
+async def test_storage_failure_uses_retry_budget_separately_from_telegram(monkeypatch) -> None:
+    import surf_pal_bot.webhook as webhook_module
+    from surf_pal_bot.inbox import InboxPersistenceError
+
+    monkeypatch.setattr(webhook_module, "RETRY_BACKOFF_SECONDS", 0.01)
+
+    class StorageFailDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise InboxPersistenceError("database is locked")
+            self.updates.append(update)
+            self.handled.set()
+
+    inbox = FakeInbox()
+    dispatcher = StorageFailDispatcher()
+    app = build_app(
+        FakeBot(),
+        dispatcher,
+        SECRET,
+        max_delivery_attempts=1,
+        inbox=inbox,  # type: ignore[arg-type]
+    )
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(63), headers=_headers())
+        assert response.status == 200
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert dispatcher.calls == 2
+        assert inbox.pending_rows == {}
+        assert inbox.completed == {63}
+    finally:
+        await client.close()

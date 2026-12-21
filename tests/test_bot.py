@@ -784,7 +784,7 @@ async def test_transient_inbox_write_failure_retries_save_reply(
     def flaky_save_reply(update_id: int, reply: str) -> None:
         nonlocal attempts
         attempts += 1
-        if attempts == 1:
+        if attempts <= 4:
             raise sqlite3.OperationalError("database is locked")
         original(update_id, reply)
 
@@ -795,7 +795,7 @@ async def test_transient_inbox_write_failure_retries_save_reply(
 
     await dispatcher.feed_update(bot, update, update_id=12)
 
-    assert attempts == 2
+    assert attempts == 5
     assert len(runtime.answers) == 1
     assert "Sweet waves." in bot.texts
     assert inbox.delivery_state(12) == ("Sweet waves.", 1)
@@ -845,3 +845,55 @@ async def test_saved_reply_resume_respects_delete_cutoff(tmp_path: Path) -> None
 
     assert bot.texts == []
     assert runtime.answers == []
+
+
+@pytest.mark.asyncio
+async def test_interrupted_delete_resumes_at_its_own_cutoff(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.mark_delete_cutoff(5, 10)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(10, 5, "/delete", message_id=10))
+
+    assert runtime.delete_calls == [5]
+    assert store.delete_already_completed(5, 10) is True
+    assert DELETE_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_lock_respects_per_user_queue_limit(tmp_path: Path) -> None:
+    class BlockingRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
+            if prepare is not None:
+                await prepare()
+            self.started.set()
+            await self.release.wait()
+            self.answers.append((user_id, text))
+            return "Sweet waves."
+
+    settings = _settings(
+        tmp_path,
+        max_queued_per_user=0,
+        queue_timeout_seconds=0.0,
+    )
+    store = UserStore(settings.db_path)
+    runtime = BlockingRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    first = asyncio.create_task(dispatcher.feed_update(bot, _update(1, 5, "first", message_id=1)))
+    await asyncio.wait_for(runtime.started.wait(), timeout=2)
+    await dispatcher.feed_update(bot, _update(2, 5, "second", message_id=2))
+    runtime.release.set()
+    await first
+
+    assert len(runtime.answers) == 1
+    assert any("previous question" in text for text in bot.texts)

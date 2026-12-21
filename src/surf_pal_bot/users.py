@@ -404,6 +404,15 @@ class UserStore:
             ).fetchone()
         return row is not None and message_id <= int(row["through_message_id"])
 
+    def is_delete_superseded(self, chat_id: int, message_id: int) -> bool:
+        """True only when a strictly newer /delete has already completed."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT through_message_id FROM deleted_messages WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        return row is not None and int(row["through_message_id"]) > message_id
+
     def delete_already_completed(self, chat_id: int, message_id: int) -> bool:
         with self._connect() as conn:
             row = conn.execute(

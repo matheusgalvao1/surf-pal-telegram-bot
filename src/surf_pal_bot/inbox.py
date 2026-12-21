@@ -300,6 +300,16 @@ class PendingInbox:
             conn.commit()
             return True
 
+    def defer(self, update_id: int, delay_seconds: float) -> bool:
+        """Defer a storage-failed row without spending Telegram delivery attempts."""
+        due = (datetime.now(UTC) + timedelta(seconds=max(0.0, delay_seconds))).isoformat()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE pending_updates SET next_attempt_at = ? WHERE update_id = ?",
+                (due, update_id),
+            )
+            return bool(cursor.rowcount)
+
     def delete_user_pending(
         self,
         user_id: int,
@@ -417,6 +427,16 @@ class MemoryInbox:
             if max_attempts > 0 and attempts >= max_attempts:
                 return False
             record["attempts"] = attempts
+            record["next_attempt_at"] = (
+                datetime.now(UTC) + timedelta(seconds=max(0.0, delay_seconds))
+            ).isoformat()
+            return True
+
+    def defer(self, update_id: int, delay_seconds: float) -> bool:
+        with self._lock:
+            record = self._pending.get(update_id)
+            if record is None:
+                return False
             record["next_attempt_at"] = (
                 datetime.now(UTC) + timedelta(seconds=max(0.0, delay_seconds))
             ).isoformat()
