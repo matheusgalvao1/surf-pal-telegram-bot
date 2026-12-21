@@ -42,7 +42,9 @@ overstating confidence.
 | `medium` | ≤ max(0.5 m, 40 % of the value) |
 | `low` | wider than that |
 
-`model_spread` gives the actual min/max per parameter. When confidence is `low`,
+`model_spread` gives the actual min/max per parameter when the provider reports
+multiple models (Stormglass; Open-Meteo returns one model and omits both spread
+and confidence). When confidence is `low`,
 quote the range ("models put the swell between 1.2 and 2.4 m") and avoid asserting
 a precise size or a turn in the forecast. Confidence is absent when only one model
 reports.

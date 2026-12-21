@@ -1,7 +1,7 @@
 # Pinned to the uv that produced uv.lock; bump both together.
 FROM python:3.12-slim
 
-COPY --from=ghcr.io/astral-sh/uv:0.6.10 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
 
 ENV PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \

@@ -184,6 +184,7 @@ def test_run_wires_a_webhook_only_when_a_secret_is_set(monkeypatch, tmp_path) ->
     from surf_pal_bot.config import Settings
 
     base = dict(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="",
         openrouter_api_key="sk-or-x",

@@ -182,7 +182,7 @@ async def run(settings: Settings) -> None:
     if not settings.allowlist and os.getenv("FLY_APP_NAME"):
         raise SystemExit(
             "Refusing to run on Fly without TELEGRAM_ALLOWED_USER_IDS: this bot "
-            "spends a shared Stormglass quota. Set it with `fly secrets set`."
+            "spends a shared forecast-provider quota. Set it with `fly secrets set`."
         )
 
     webhook_url = resolve_webhook_url(settings)

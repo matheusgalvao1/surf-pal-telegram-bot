@@ -2,7 +2,7 @@
 name: surf-pal
 description: 'Answer surf questions with the surf-pal MCP server: is it worth paddling out, which day and window are best, tide and daylight, and saving a break by name. Use when the user asks about surf conditions, waves, swell, wind, water temperature or tides, including a bare "should I surf?" or a beach name with no coordinates. Never answer conditions from memory.'
 license: MIT
-compatibility: 'Requires the surf-pal MCP server connected over stdio and a Stormglass API key (free tier). Network access is needed for Stormglass; OpenStreetMap lookups are optional and can be disabled, leaving saved spots usable offline.'
+compatibility: 'Requires the surf-pal MCP server connected over stdio and either a keyless Open-Meteo endpoint or a Stormglass API key (free tier). Network access is needed for the forecast provider; OpenStreetMap lookups are optional and can be disabled, leaving saved spots usable offline.'
 ---
 
 # Surf Pal
@@ -60,7 +60,7 @@ Read these when the summary here is not enough. Paths are relative to this file.
    break.
 4. **Forecast it.** `surf_forecast(spot=<name>)`.
 
-`find_spot` and `describe_spot` use OpenStreetMap and cost no Stormglass quota.
+`find_spot` and `describe_spot` use OpenStreetMap and cost no forecast quota.
 
 ## Reading the reply
 
@@ -71,7 +71,8 @@ Lead with the decision, then the evidence:
   ("7.2/10, good") instead of reciting the factor list.
 - `summary.best_window` is the honest answer to "when should I go". Give its day,
   local hours and mean score before discussing individual rows.
-- `confidence` reflects how much the models disagree. When it is `low`, say the
+- `confidence` reflects how much the models disagree; it is absent when the
+  provider returns only one model (Open-Meteo). When it is `low`, say the
   forecast is uncertain and quote the range from `model_spread`, not a single
   number.
 - Check `data.stale`. If true, the API was unavailable or out of quota and this is
@@ -92,22 +93,25 @@ Use this order; it survives being read on a phone at the beach:
 
 ## Quota discipline
 
-The free Stormglass tier is 10 requests per day. It should not disappear to
-carelessness:
+The budget depends on the configured provider: the free Stormglass tier is **10
+requests per day**, while keyless Open-Meteo allows **10,000 calls per day** (a
+forecast fetch uses 2 calls). Both cache snapshots for 3 hours, so a repeat
+question about the same break is free:
 
 - A `surf_forecast` call is free when a snapshot less than 3 hours old covers the
   window. Asking for another day, a tighter window or an hourly interval is local
   slicing, not a new request.
-- `refresh=true` spends a request. Use it only when the user asks for the newest
-  run, and confirm the budget first.
-- A cached answer may report `quota: null` because the `quota` block comes from the
-  API response, and a cache hit made none. Call `check_api_key` when you need the
-  real number; it is free.
+- `refresh=true` spends a request (2 calls on Open-Meteo). Use it only when the
+  user asks for the newest run, and confirm the budget first.
+- A cached answer may report `quota: null` because the `quota` block comes from
+  the API response, and a cache hit made none. On Open-Meteo it is always `null`.
+  Call `check_api_key` when you need the real number; it is free.
 - `tide_extremes`, `tide_sea_level`, `astronomy`, `get_elevation` and
   `fetch_point_data` cost one request each, however recent the forecast snapshot
-  is.
-- If `quota.remaining` is 0, work from the snapshot, mention the 00:00 UTC reset,
-  and never retry in a loop.
+  is (Open-Meteo does not support `fetch_point_data` or `find_tide_stations`).
+- If `quota.remaining` is 0 on Stormglass, work from the snapshot, mention the
+  00:00 UTC reset, and never retry in a loop. Open-Meteo is rate-limited rather
+  than quota-exhausted: on a 429 wait and retry.
 
 ## Pitfalls
 
@@ -119,8 +123,9 @@ carelessness:
   not a second opinion on waves.
 - Do not call `surf_forecast` repeatedly looking for a better answer. Within three
   hours the data is identical; after that it costs a request.
-- Tide is astronomical and station-based, not modelled, so never derive high tide
-  from wave data.
+- Tide comes from station data on Stormglass; Open-Meteo derives `tide_extremes`
+  from modelled sea level (`basis: "derived"`), which is approximate near coasts.
+  Never derive high tide from a forecast row's sea-level residual.
 
 ## Example
 
