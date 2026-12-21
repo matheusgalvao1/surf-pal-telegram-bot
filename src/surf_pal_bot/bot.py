@@ -42,7 +42,7 @@ TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
 DELETE_MESSAGE = (
     "Deleted your conversation history and saved breaks. Usage counters are kept "
-    "briefly to prevent abuse. Send a message whenever you want to start again."
+    "for abuse and cost control. Send a message whenever you want to start again."
 )
 
 WELCOME = (
@@ -66,7 +66,7 @@ def privacy_message(settings: Settings) -> str:
         f"Usage counters and inactive user records expire after "
         f"{settings.data_retention_days} days; blocked accounts are retained for moderation."
         if settings.data_retention_days > 0
-        else "Usage counters and user records are kept until deleted."
+        else "Usage counters and user records are kept for abuse and cost control."
     )
     return (
         "<b>Privacy</b>\n\n"
@@ -76,9 +76,9 @@ def privacy_message(settings: Settings) -> str:
         "data comes from Open-Meteo and place lookups from OpenStreetMap/Nominatim.\n\n"
         f"{sessions} {data}\n\n"
         "/reset clears the current conversation; /delete removes your history and "
-        "saved spots. Shared forecast and place caches contain no personal data. "
-        "Server volume backups may retain data according to the hosting snapshot "
-        "retention."
+        "saved spots. Shared forecast and place caches contain no conversation "
+        "history; place-search cache keys are hashed. Server volume backups may "
+        "retain data according to the hosting snapshot retention."
     )
 
 
@@ -354,12 +354,24 @@ def resolve_webhook_url(settings: Settings) -> str | None:
     return f"{base}{WEBHOOK_PATH}"
 
 
+def ensure_open_access_supported(settings: Settings) -> None:
+    """Refuse an open deployment until profile-scoped storage is integrated."""
+    if settings.telegram_access_mode == "open":
+        raise SystemExit(
+            "Refusing open access: this revision still uses the shared single-user "
+            "spots file. Deploy the profile-scoped bot build or set "
+            "TELEGRAM_ACCESS_MODE=allowlist."
+        )
+
+
 async def run(settings: Settings) -> None:
     started = time.monotonic()
 
     def boot_complete() -> None:
         faulthandler.cancel_dump_traceback_later()
         logger.info("boot complete in %.1fs", time.monotonic() - started)
+
+    ensure_open_access_supported(settings)
 
     if (
         settings.telegram_access_mode == "allowlist"

@@ -319,3 +319,11 @@ async def test_block_rejects_non_ascii_overflowing_or_missing_ids(tmp_path: Path
 
     assert all("Usage:" in text for text in bot.texts)
     assert store.stats()["users_blocked"] == 0
+
+
+def test_open_startup_is_refused_until_scoped_storage_exists(tmp_path: Path) -> None:
+    from surf_pal_bot.bot import ensure_open_access_supported
+
+    with pytest.raises(SystemExit, match="profile-scoped"):
+        ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="open"))
+    ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="allowlist"))
