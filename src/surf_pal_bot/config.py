@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     telegram_allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     #: Comma-separated admin ids: always allowed, can use /stats and /block.
     telegram_admin_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    #: Explicit owner of the legacy single-user /data/spots.json file. Required
+    #: once to migrate it into that user's profile; never guessed from admins.
+    telegram_legacy_spots_owner_id: int | None = None
 
     # --- Model (OpenRouter is OpenAI-compatible) ------------------------
     openrouter_api_key: SecretStr
@@ -97,6 +100,9 @@ class Settings(BaseSettings):
     #: request with >10 variables or a multi-day span can reserve more than one
     #: unit; leaves headroom below the free tier's 10,000/day allowance.
     surf_pal_daily_call_budget: int = Field(default=9000, ge=0)
+    #: Allow model-triggered refresh=true to bypass the snapshot cache. Off in
+    #: open mode so one message cannot spend upstream quota needlessly.
+    surf_pal_allow_refresh: bool = False
     #: Override the MCP server binary. Auto-detected from the venv when unset.
     surf_pal_mcp_command: str | None = None
 
@@ -150,6 +156,7 @@ class Settings(BaseSettings):
         "webhook_base_url",
         "stormglass_api_key",
         "surf_pal_contact_email",
+        "telegram_legacy_spots_owner_id",
         mode="before",
     )
     @classmethod
@@ -226,8 +233,10 @@ class Settings(BaseSettings):
             "SURF_PAL_TIMEZONE": self.surf_pal_timezone,
             "SURF_PAL_UNITS": self.surf_pal_units,
             "SURF_PAL_CACHE_DIR": str(self.snapshot_dir.resolve()),
+            "SURF_PAL_PROFILES_DIR": str(self.profiles_dir.resolve()),
             "SURF_PAL_SPOTS_FILE": str(self.spots_file.resolve()),
             "SURF_PAL_DAILY_CALL_BUDGET": str(self.surf_pal_daily_call_budget),
+            "SURF_PAL_ALLOW_REFRESH": "1" if self.surf_pal_allow_refresh else "0",
         }
         if self.stormglass_api_key is not None:
             env["STORMGLASS_API_KEY"] = self.stormglass_api_key.get_secret_value()

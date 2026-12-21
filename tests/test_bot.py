@@ -344,38 +344,6 @@ async def test_block_rejects_non_ascii_overflowing_or_missing_ids(tmp_path: Path
     assert store.stats()["users_blocked"] == 0
 
 
-def test_open_startup_is_refused_until_scoped_storage_exists(tmp_path: Path) -> None:
-    from surf_pal_bot.bot import ensure_open_access_supported
-
-    with pytest.raises(SystemExit, match="profile-scoped"):
-        ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="open"))
-    ensure_open_access_supported(
-        _settings(
-            tmp_path,
-            telegram_access_mode="allowlist",
-            telegram_allowed_user_ids="7",
-            telegram_admin_user_ids="7",
-        )
-    )
-    with pytest.raises(SystemExit, match="multiple authorized users"):
-        ensure_open_access_supported(
-            _settings(
-                tmp_path,
-                telegram_access_mode="allowlist",
-                telegram_allowed_user_ids="7, 8",
-            )
-        )
-    with pytest.raises(SystemExit, match="multiple authorized users"):
-        ensure_open_access_supported(
-            _settings(
-                tmp_path,
-                telegram_access_mode="allowlist",
-                telegram_allowed_user_ids="7",
-                telegram_admin_user_ids="8",
-            )
-        )
-
-
 @pytest.mark.asyncio
 async def test_daily_limit_rejects_without_calling_model(tmp_path: Path) -> None:
     settings = _settings(tmp_path, user_daily_messages=1, user_burst_messages=0)
