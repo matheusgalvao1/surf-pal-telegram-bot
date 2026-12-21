@@ -14,7 +14,9 @@ import os
 import signal
 import sqlite3
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -326,15 +328,34 @@ def build_dispatcher(
                     store.reset_already_completed, chat_id, message_id
                 )
                 if not already_reset:
-                    snapshot = await asyncio.to_thread(store.get_reset_intent, chat_id, message_id)
-                    if snapshot is None:
-                        snapshot = await asyncio.to_thread(
-                            runtime.snapshot_session_files, record.user_id
+                    intent = await asyncio.to_thread(store.get_reset_intent, chat_id, message_id)
+                    if intent is None:
+                        token = uuid.uuid4().hex
+                        retired = str(
+                            settings.data_dir
+                            / "reset-trash"
+                            / f"session_tg-{record.user_id}-{token}"
                         )
                         await asyncio.to_thread(
-                            store.save_reset_intent, chat_id, message_id, snapshot
+                            runtime.prepare_session_generation,
+                            record.user_id,
+                            token,
                         )
-                    await asyncio.to_thread(runtime.reset_session_files, record.user_id, snapshot)
+                        await asyncio.to_thread(
+                            store.save_reset_intent,
+                            chat_id,
+                            message_id,
+                            token,
+                            retired,
+                        )
+                    else:
+                        token, retired = intent
+                    await asyncio.to_thread(
+                        runtime.retire_session_generation,
+                        record.user_id,
+                        token,
+                        Path(retired),
+                    )
                     await asyncio.to_thread(store.record_reset_completed, chat_id, message_id)
             except Exception:
                 logger.exception("reset failed user_id=%s", record.user_id)

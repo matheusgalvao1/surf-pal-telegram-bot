@@ -58,10 +58,10 @@ class FakeRuntime:
     async def reset_user(self, user_id: int) -> None:
         self.reset_calls.append(user_id)
 
-    def snapshot_session_files(self, user_id: int) -> list[str]:
-        return []
+    def prepare_session_generation(self, user_id: int, token: str) -> None:
+        return None
 
-    def reset_session_files(self, user_id: int, relative_paths: list[str]) -> None:
+    def retire_session_generation(self, user_id: int, token: str, retired_path: Path) -> None:
         self.reset_calls.append(user_id)
 
     async def delete_user_data(self, user_id: int) -> None:
@@ -1045,7 +1045,7 @@ async def test_reset_retry_clears_only_original_session_generation(tmp_path: Pat
     runtime = AgentRuntime(settings)
     session_dir = settings.sessions_dir / "session_tg-5"
     session_dir.mkdir(parents=True)
-    old_file = session_dir / "old.json"
+    old_file = session_dir / "session.json"
     old_file.write_text('{"old": true}', encoding="utf-8")
     original_record = store.record_reset_completed
 
@@ -1062,10 +1062,11 @@ async def test_reset_retry_clears_only_original_session_generation(tmp_path: Pat
     assert not old_file.exists()
     assert "Couldn't clear" in bot.texts[-1]
 
-    newer_file = session_dir / "new.json"
+    newer_file = session_dir / "session.json"
     session_dir.mkdir(parents=True, exist_ok=True)
     newer_file.write_text('{"new": true}', encoding="utf-8")
     await dispatcher.feed_update(bot, update)
 
     assert newer_file.exists()
+    assert newer_file.read_text(encoding="utf-8") == '{"new": true}'
     assert "Couldn't clear" not in bot.texts[-1]

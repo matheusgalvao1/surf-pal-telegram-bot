@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS pending_updates (
     reply TEXT,
     delivery_index INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
+    terminal INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TEXT,
     received_at TEXT NOT NULL
 );
@@ -48,6 +49,7 @@ class PendingUpdate:
     user_id: int | None
     message_id: int | None
     next_attempt_at: str | None
+    terminal: bool = False
 
 
 def _cutoff(now: datetime, max_age_hours: int) -> str:
@@ -99,6 +101,7 @@ class PendingInbox:
                 "reply": "TEXT",
                 "delivery_index": "INTEGER NOT NULL DEFAULT 0",
                 "attempts": "INTEGER NOT NULL DEFAULT 0",
+                "terminal": "INTEGER NOT NULL DEFAULT 0",
                 "next_attempt_at": "TEXT",
             }
             for column, ddl in additions.items():
@@ -215,7 +218,7 @@ class PendingInbox:
     def pending(self, limit: int | None = None) -> list[PendingUpdate]:
         with self._connect() as conn:
             query = (
-                "SELECT update_id, payload, user_id, message_id, next_attempt_at "
+                "SELECT update_id, payload, user_id, message_id, next_attempt_at, terminal "
                 "FROM pending_updates ORDER BY update_id"
             )
             params: tuple[int, ...] = ()
@@ -230,6 +233,7 @@ class PendingInbox:
                 user_id=int(row[2]) if row[2] is not None else None,
                 message_id=int(row[3]) if row[3] is not None else None,
                 next_attempt_at=str(row[4]) if row[4] is not None else None,
+                terminal=bool(int(row[5] or 0)),
             )
             for row in rows
         ]
@@ -291,6 +295,11 @@ class PendingInbox:
                 return False
             attempts = int(row["attempts"] or 0) + 1
             if max_attempts > 0 and attempts >= max_attempts:
+                conn.execute(
+                    "UPDATE pending_updates SET attempts = ?, terminal = 1, "
+                    "next_attempt_at = NULL WHERE update_id = ?",
+                    (attempts, update_id),
+                )
                 conn.commit()
                 return False
             conn.execute(
@@ -373,6 +382,7 @@ class MemoryInbox:
                 "reply": None,
                 "delivery_index": 0,
                 "attempts": 0,
+                "terminal": False,
                 "next_attempt_at": None,
                 "received_at": datetime.now(UTC).isoformat(),
             }
@@ -390,6 +400,7 @@ class MemoryInbox:
                     user_id=record["user_id"],
                     message_id=record["message_id"],
                     next_attempt_at=record["next_attempt_at"],
+                    terminal=bool(record.get("terminal", False)),
                 )
                 for update_id, record in items
             ]
@@ -425,6 +436,9 @@ class MemoryInbox:
                 return False
             attempts = int(record["attempts"]) + 1
             if max_attempts > 0 and attempts >= max_attempts:
+                record["attempts"] = attempts
+                record["terminal"] = True
+                record["next_attempt_at"] = None
                 return False
             record["attempts"] = attempts
             record["next_attempt_at"] = (

@@ -341,41 +341,31 @@ class AgentRuntime:
         """Synchronous compatibility wrapper for clearing one conversation."""
         self._clear_session(user_id)
 
-    def snapshot_session_files(self, user_id: int) -> list[str]:
-        """List files belonging to the current session generation."""
+    RESET_MARKER_NAME = ".surf_pal_reset_generation"
+
+    def prepare_session_generation(self, user_id: int, token: str) -> None:
+        """Tag the active session directory as belonging to this reset operation."""
         session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
         if not session_dir.is_dir():
-            return []
-        return sorted(
-            str(path.relative_to(session_dir)) for path in session_dir.rglob("*") if path.is_file()
-        )
-
-    def reset_session_files(self, user_id: int, relative_paths: list[str]) -> None:
-        """Remove only files from a previously snapshotted session generation."""
-        base = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
-        if not base.is_dir():
             return
-        root = base.resolve()
-        for relative in relative_paths:
-            try:
-                path = (base / relative).resolve()
-            except OSError:
-                continue
-            if root not in path.parents:
-                continue
-            if path.is_file() or path.is_symlink():
-                path.unlink(missing_ok=True)
-        # Clean up empty directories, including the session root when nothing newer remains.
-        directories = sorted(
-            (path for path in base.rglob("*") if path.is_dir()),
-            key=lambda p: len(p.parts),
-            reverse=True,
-        )
-        for directory in directories:
-            with contextlib.suppress(OSError):
-                directory.rmdir()
-        with contextlib.suppress(OSError):
-            base.rmdir()
+        (session_dir / self.RESET_MARKER_NAME).write_text(token, encoding="utf-8")
+
+    def retire_session_generation(self, user_id: int, token: str, retired_path: Path) -> None:
+        """Retire only the generation tagged with token, never a newer session."""
+        session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
+        marker = session_dir / self.RESET_MARKER_NAME
+        if session_dir.is_dir():
+            matches = False
+            if marker.is_file():
+                with contextlib.suppress(OSError):
+                    matches = marker.read_text(encoding="utf-8").strip() == token
+            if matches:
+                retired_path.parent.mkdir(parents=True, exist_ok=True)
+                if retired_path.exists() or retired_path.is_symlink():
+                    self._remove_path(retired_path)
+                os.replace(session_dir, retired_path)
+        if retired_path.exists() or retired_path.is_symlink():
+            self._remove_path(retired_path)
 
     async def reset_user(self, user_id: int) -> None:
         """Forget one user's conversation, serialized against an active turn.

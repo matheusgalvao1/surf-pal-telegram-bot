@@ -859,3 +859,28 @@ async def test_exhausted_retry_completion_failure_uses_completion_only_retry(mon
         assert inbox.completed == {68}
     finally:
         await client.close()
+
+
+async def test_terminal_pending_update_finalizes_after_restart_without_dispatch(
+    tmp_path,
+) -> None:
+    from surf_pal_bot.inbox import PendingInbox
+
+    inbox = PendingInbox(tmp_path / "bot.db")
+    inbox.accept(69, _update_json(69), user_id=1, message_id=69)
+    assert inbox.schedule_retry(69, 60, max_attempts=1) is False
+    assert inbox.pending()[0].terminal is True
+
+    dispatcher = FakeDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        for _ in range(100):
+            if not inbox.pending():
+                break
+            await asyncio.sleep(0.02)
+        assert inbox.pending() == []
+        assert dispatcher.updates == []
+        assert inbox.accept(69, _update_json(69), user_id=1, message_id=69) == "duplicate"
+    finally:
+        await client.close()

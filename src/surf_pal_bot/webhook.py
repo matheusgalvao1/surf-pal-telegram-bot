@@ -158,6 +158,14 @@ def build_app(
                 await asyncio.sleep(completion_delay)
                 completion_delay = min(completion_delay * 2, 2.0)
 
+    async def run_finalize(update_id: int) -> None:
+        try:
+            await finalize_completion(update_id)
+        finally:
+            inflight.pop(update_id, None)
+            if accepting[0]:
+                wake.set()
+
     async def run_one(update_id: int, update: Update) -> None:
         outcome = "done"
         delay = 0.0
@@ -223,6 +231,12 @@ def build_app(
                 if len(inflight) >= max_pending_updates:
                     break
                 if item.update_id in inflight:
+                    continue
+                if item.terminal:
+                    task = asyncio.create_task(run_finalize(item.update_id))
+                    inflight[item.update_id] = task
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
                     continue
                 memory_due = fallback_until.get(item.update_id, 0.0)
                 if memory_due > loop_now:
