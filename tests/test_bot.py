@@ -326,4 +326,28 @@ def test_open_startup_is_refused_until_scoped_storage_exists(tmp_path: Path) -> 
 
     with pytest.raises(SystemExit, match="profile-scoped"):
         ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="open"))
-    ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="allowlist"))
+    ensure_open_access_supported(
+        _settings(
+            tmp_path,
+            telegram_access_mode="allowlist",
+            telegram_allowed_user_ids="7",
+            telegram_admin_user_ids="7",
+        )
+    )
+    with pytest.raises(SystemExit, match="multiple authorized users"):
+        ensure_open_access_supported(
+            _settings(
+                tmp_path,
+                telegram_access_mode="allowlist",
+                telegram_allowed_user_ids="7, 8",
+            )
+        )
+    with pytest.raises(SystemExit, match="multiple authorized users"):
+        ensure_open_access_supported(
+            _settings(
+                tmp_path,
+                telegram_access_mode="allowlist",
+                telegram_allowed_user_ids="7",
+                telegram_admin_user_ids="8",
+            )
+        )

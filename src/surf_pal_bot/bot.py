@@ -355,12 +355,20 @@ def resolve_webhook_url(settings: Settings) -> str | None:
 
 
 def ensure_open_access_supported(settings: Settings) -> None:
-    """Refuse an open deployment until profile-scoped storage is integrated."""
+    """Refuse multi-user startup while spots still share one legacy file."""
     if settings.telegram_access_mode == "open":
         raise SystemExit(
             "Refusing open access: this revision still uses the shared single-user "
             "spots file. Deploy the profile-scoped bot build or set "
             "TELEGRAM_ACCESS_MODE=allowlist."
+        )
+    authorized = settings.admins | settings.allowlist
+    if len(authorized) > 1:
+        raise SystemExit(
+            "Refusing allowlist mode with multiple authorized users: this revision "
+            "still shares one spots file. Authorize only one account (set the same "
+            "allowlist id as owner or only one admin), or deploy the profile-scoped "
+            "bot build."
         )
 
 
