@@ -351,3 +351,92 @@ def test_open_startup_is_refused_until_scoped_storage_exists(tmp_path: Path) -> 
                 telegram_admin_user_ids="8",
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_daily_limit_rejects_without_calling_model(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, user_daily_messages=1, user_burst_messages=0)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "first"))
+    await dispatcher.feed_update(bot, _update(2, 5, "second"))
+
+    assert runtime.answers == [(5, "first")]
+    assert "today's message limit" in bot.texts[-1]
+
+
+@pytest.mark.asyncio
+async def test_burst_limit_rejects_quick_follow_up(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, user_burst_messages=1, user_burst_window_seconds=60)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "first"))
+    await dispatcher.feed_update(bot, _update(2, 5, "second"))
+
+    assert runtime.answers == [(5, "first")]
+    assert "slow down" in bot.texts[-1]
+
+
+@pytest.mark.asyncio
+async def test_too_long_message_is_rejected_before_quota(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, max_input_chars=5)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "too long"))
+
+    assert runtime.answers == []
+    assert "keep it under 5" in bot.texts[-1]
+    assert store.stats()["messages_today"] == 0
+
+
+@pytest.mark.asyncio
+async def test_busy_error_becomes_friendly_reply(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import BusyError
+
+    class BusyRuntime(FakeRuntime):
+        async def answer(self, user_id: int, text: str) -> str:
+            raise BusyError("queue")
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    dispatcher = build_dispatcher(settings, BusyRuntime(), store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "hello"))
+
+    assert "lineup is packed" in bot.texts[-1]
+
+
+@pytest.mark.asyncio
+async def test_send_answer_retries_telegram_flood_control(monkeypatch) -> None:
+    from aiogram.exceptions import TelegramRetryAfter
+
+    import surf_pal_bot.bot as bot_module
+    from surf_pal_bot.bot import _send_answer
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(bot_module.asyncio, "sleep", no_sleep)
+    attempts: list[str] = []
+
+    class FloodyMessage:
+        async def answer(self, text: str, **kwargs: Any) -> Any:
+            attempts.append(text)
+            if len(attempts) == 1:
+                raise TelegramRetryAfter(SimpleNamespace(), "flood", retry_after=1)
+            return SimpleNamespace()
+
+    await _send_answer(FloodyMessage(), "hello")  # type: ignore[arg-type]
+
+    assert len(attempts) == 2
+>>>>>>> 678022a (Add open-access quotas, bounded queues and Telegram retry handling)

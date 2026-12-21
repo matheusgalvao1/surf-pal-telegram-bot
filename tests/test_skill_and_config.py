@@ -199,3 +199,14 @@ def test_state_paths_live_under_the_data_dir(tmp_path) -> None:
     settings = _base_settings(data_dir=tmp_path / "data")
     assert settings.db_path == tmp_path / "data" / "bot.db"
     assert settings.profiles_dir == tmp_path / "data" / "profiles"
+
+
+def test_open_use_defaults_cap_history_and_turns() -> None:
+    settings = _base_settings()
+    assert settings.context_window_messages == 40
+    assert settings.user_daily_messages == 25
+    assert settings.global_daily_messages == 500
+    assert settings.max_concurrent_turns == 8
+    assert settings.max_queued_turns == 40
+    assert settings.max_queued_per_user == 1
+    assert settings.max_input_chars == 2000

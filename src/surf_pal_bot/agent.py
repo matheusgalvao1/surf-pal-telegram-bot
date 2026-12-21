@@ -22,8 +22,17 @@ from .config import Settings
 from .prompt import load_system_prompt
 from .retention import prune_sessions
 from .skill import build_reference_tool
+from .users import UserStore
 
 logger = logging.getLogger(__name__)
+
+
+class BusyError(RuntimeError):
+    """The bot is at its concurrency/queue limit for this request."""
+
+    def __init__(self, reason: str = "queue") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def resolve_mcp_command(settings: Settings) -> tuple[str, list[str]]:
@@ -45,8 +54,9 @@ class AgentRuntime:
     no stale tool state between Telegram users.
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, user_store: UserStore | None = None) -> None:
         self.settings = settings
+        self._user_store = user_store
         self._client: MCPClient | None = None
         self._tools: list = []
         self._system_prompt = load_system_prompt(settings.prompt_file)
@@ -69,7 +79,9 @@ class AgentRuntime:
         )
         self._reference_tool = build_reference_tool(settings.skills_dir)
         self._locks: dict[int, asyncio.Lock] = {}
-        self._semaphore = asyncio.Semaphore(2)
+        self._inflight_users: dict[int, int] = {}
+        self._queued = 0
+        self._semaphore = asyncio.Semaphore(settings.max_concurrent_turns)
 
     # -- lifecycle -----------------------------------------------------
 
@@ -138,34 +150,99 @@ class AgentRuntime:
 
     # -- public API ----------------------------------------------------
 
+    async def _acquire_global(self) -> None:
+        """Take one global turn slot, or wait in the bounded queue."""
+        if self._semaphore.locked():
+            if self._queued >= self.settings.max_queued_turns:
+                raise BusyError("queue")
+            self._queued += 1
+            try:
+                try:
+                    await asyncio.wait_for(
+                        self._semaphore.acquire(),
+                        timeout=self.settings.queue_timeout_seconds,
+                    )
+                except TimeoutError:
+                    raise BusyError("queue") from None
+            finally:
+                self._queued -= 1
+        else:
+            await self._semaphore.acquire()
+
+    async def _record_usage(self, user_id: int, result: object) -> None:
+        if self._user_store is None:
+            return
+        metrics = getattr(result, "metrics", None)
+        usage = getattr(metrics, "accumulated_usage", None) or {}
+        tool_metrics = getattr(metrics, "tool_metrics", None) or {}
+        try:
+            await asyncio.to_thread(
+                self._user_store.record_usage,
+                user_id,
+                input_tokens=int(usage.get("inputTokens", 0) or 0),
+                output_tokens=int(usage.get("outputTokens", 0) or 0),
+                tool_calls=len(tool_metrics),
+            )
+        except Exception:
+            logger.exception("usage accounting failed user_id=%s", user_id)
+
     async def answer(self, user_id: int, text: str) -> str:
         lock = self._locks.setdefault(user_id, asyncio.Lock())
-        async with lock, self._semaphore:
-            agent = self.build_agent(user_id)
-            cancel = threading.Event()
-            task = asyncio.create_task(
-                agent.invoke_async(
-                    text,
-                    cancel_signal=cancel,
-                    limits={
-                        "turns": self.settings.max_agent_turns,
-                        "output_tokens": self.settings.max_output_tokens,
-                    },
+        inflight = self._inflight_users.get(user_id, 0)
+        if inflight >= self.settings.max_queued_per_user + 1:
+            raise BusyError("user")
+        self._inflight_users[user_id] = inflight + 1
+        try:
+            try:
+                await asyncio.wait_for(
+                    lock.acquire(),
+                    timeout=self.settings.queue_timeout_seconds,
                 )
-            )
-            done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
-            if task in done:
-                return str(task.result()).strip()
+            except TimeoutError:
+                raise BusyError("user") from None
+            try:
+                await self._acquire_global()
+                try:
+                    return await self._run_turn(user_id, text)
+                finally:
+                    self._semaphore.release()
+            finally:
+                lock.release()
+        finally:
+            remaining = self._inflight_users.get(user_id, 1) - 1
+            if remaining <= 0:
+                self._inflight_users.pop(user_id, None)
+            else:
+                self._inflight_users[user_id] = remaining
 
-            # Ask the run to stop where it is, rather than yanking the coroutine:
-            # Strands executes model and tool calls in threads.
-            cancel.set()
-            done, _ = await asyncio.wait({task}, timeout=5)
-            if task not in done:
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-            raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
+    async def _run_turn(self, user_id: int, text: str) -> str:
+        agent = self.build_agent(user_id)
+        cancel = threading.Event()
+        task = asyncio.create_task(
+            agent.invoke_async(
+                text,
+                cancel_signal=cancel,
+                limits={
+                    "turns": self.settings.max_agent_turns,
+                    "output_tokens": self.settings.max_output_tokens,
+                },
+            )
+        )
+        done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
+        if task in done:
+            result = task.result()
+            await self._record_usage(user_id, result)
+            return str(result).strip()
+
+        # Ask the run to stop where it is, rather than yanking the coroutine:
+        # Strands executes model and tool calls in threads.
+        cancel.set()
+        done, _ = await asyncio.wait({task}, timeout=5)
+        if task not in done:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
 
     @staticmethod
     def _remove_path(path: Path) -> None:

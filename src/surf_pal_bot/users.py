@@ -11,6 +11,7 @@ networked store.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -36,7 +37,22 @@ CREATE TABLE IF NOT EXISTS daily_usage (
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+    user_id INTEGER PRIMARY KEY,
+    tokens REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+
+@dataclass(frozen=True)
+class LimitDecision:
+    """Result of a per-message quota check."""
+
+    allowed: bool
+    reason: str | None = None
+    retry_after_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,6 +161,128 @@ class UserStore:
                 (user_id, day),
             )
 
+    def record_usage(
+        self,
+        user_id: int,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        tool_calls: int = 0,
+        day: str | None = None,
+    ) -> None:
+        """Add model/tool usage to today's counters."""
+        self.ensure_user(user_id)
+        day = day or _today()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_usage (user_id, day, input_tokens, output_tokens, tool_calls)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, day) DO UPDATE SET
+                    input_tokens = input_tokens + excluded.input_tokens,
+                    output_tokens = output_tokens + excluded.output_tokens,
+                    tool_calls = tool_calls + excluded.tool_calls
+                """,
+                (user_id, day, max(0, input_tokens), max(0, output_tokens), max(0, tool_calls)),
+            )
+
+    def consume_message(
+        self,
+        user_id: int,
+        *,
+        daily_cap: int = 0,
+        global_cap: int = 0,
+        burst_capacity: int = 0,
+        burst_window_seconds: float = 60.0,
+        now: datetime | None = None,
+    ) -> LimitDecision:
+        """Atomically check limits and count one accepted message.
+
+        The transaction prevents concurrent webhook tasks from racing past the
+        per-user/global daily caps. The token bucket state is stored in SQLite so
+        an autostop cold start does not reset a user's burst allowance.
+        """
+        current = now or datetime.now(UTC)
+        day = current.date().isoformat()
+        now_iso = current.isoformat()
+        self.ensure_user(user_id)
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if daily_cap > 0:
+                row = conn.execute(
+                    "SELECT messages FROM daily_usage WHERE user_id = ? AND day = ?",
+                    (user_id, day),
+                ).fetchone()
+                if row is not None and int(row["messages"]) >= daily_cap:
+                    conn.commit()
+                    return LimitDecision(False, "daily")
+            if global_cap > 0:
+                total = conn.execute(
+                    "SELECT COALESCE(SUM(messages), 0) FROM daily_usage WHERE day = ?",
+                    (day,),
+                ).fetchone()[0]
+                if int(total) >= global_cap:
+                    conn.commit()
+                    return LimitDecision(False, "global")
+
+            if burst_capacity > 0 and burst_window_seconds > 0:
+                refill_rate = burst_capacity / burst_window_seconds
+                row = conn.execute(
+                    "SELECT tokens, updated_at FROM rate_limits WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                tokens = float(burst_capacity)
+                if row is not None:
+                    previous = datetime.fromisoformat(str(row["updated_at"]))
+                    elapsed = max(0.0, (current - previous).total_seconds())
+                    tokens = min(
+                        float(burst_capacity), float(row["tokens"]) + elapsed * refill_rate
+                    )
+                if tokens < 1.0:
+                    conn.execute(
+                        """
+                        INSERT INTO rate_limits (user_id, tokens, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            tokens = excluded.tokens,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, tokens, now_iso),
+                    )
+                    conn.commit()
+                    retry = max(1, math.ceil((1.0 - tokens) / refill_rate))
+                    return LimitDecision(False, "burst", retry)
+                tokens -= 1.0
+                conn.execute(
+                    """
+                    INSERT INTO rate_limits (user_id, tokens, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        tokens = excluded.tokens,
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, tokens, now_iso),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO daily_usage (user_id, day, messages)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id, day) DO UPDATE SET
+                    messages = messages + 1
+                """,
+                (user_id, day),
+            )
+            conn.commit()
+            return LimitDecision(True)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def mark_deleted(self, user_id: int) -> None:
         """Remember that the user cleared their content; keep usage counters."""
         now = _now()
@@ -200,10 +338,18 @@ class UserStore:
             messages_total = conn.execute(
                 "SELECT COALESCE(SUM(messages), 0) FROM daily_usage"
             ).fetchone()[0]
+            input_tokens = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens), 0) FROM daily_usage WHERE day = ?", (day,)
+            ).fetchone()[0]
+            output_tokens = conn.execute(
+                "SELECT COALESCE(SUM(output_tokens), 0) FROM daily_usage WHERE day = ?", (day,)
+            ).fetchone()[0]
         return {
             "users_total": int(total_users),
             "users_blocked": int(blocked),
             "users_active_today": int(active_today),
             "messages_today": int(messages_today),
             "messages_total": int(messages_total),
+            "input_tokens_today": int(input_tokens),
+            "output_tokens_today": int(output_tokens),
         }

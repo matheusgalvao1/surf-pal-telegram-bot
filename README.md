@@ -97,12 +97,16 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
 - The reply is written after that 200, so the proxy would otherwise consider the
   machine idle and stop it mid-answer. While a turn runs, the bot pings its own
   `/health` to stay awake.
-- One conversation per Telegram user, pruned at startup once it has been idle
-  for `SESSION_MAX_AGE_DAYS` (7) — under scale-to-zero that runs on every cold
-  start, not just on deploys. The model sees the last
-  `CONTEXT_WINDOW_MESSAGES` messages (100 ≈ 25 exchanges).
-- One machine only — file-based sessions and a single volume don't scale
-  sideways.
+- One conversation per Telegram user, pruned at startup and every 12 hours
+  while the machine is warm once it has been idle for `SESSION_MAX_AGE_DAYS`
+  (7). The model sees the last `CONTEXT_WINDOW_MESSAGES` messages (40 ≈ 10
+  exchanges by default, to keep open-access costs bounded).
+- Open-access safeguards: per-user burst token bucket, per-user and whole-bot
+  daily message caps, input-length limit, one active plus bounded queued turn
+  per user, and a bounded global concurrency queue. All are environment-tunable
+  (see `.env.example`); `/stats` for admins shows today's messages and tokens.
+- One machine only — file-based sessions, SQLite state and a single volume
+  don't scale sideways.
 
 ## Quota and providers
 

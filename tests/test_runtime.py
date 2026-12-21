@@ -130,3 +130,48 @@ async def test_standalone_delete_removes_legacy_spots_for_only_authorized_user(
     await runtime.delete_user_data(5)
 
     assert not settings.spots_file.exists()
+@pytest.mark.asyncio
+async def test_turn_is_rejected_when_global_queue_is_full(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import BusyError
+
+    settings = _settings(tmp_path)
+    settings.max_concurrent_turns = 1
+    settings.max_queued_turns = 0
+    runtime = AgentRuntime(settings)
+    runtime._model = FakeModel("ok")
+    runtime._tools = []
+    await runtime._semaphore.acquire()
+    try:
+        with pytest.raises(BusyError, match="queue"):
+            await runtime.answer(1, "hello")
+    finally:
+        runtime._semaphore.release()
+
+
+@pytest.mark.asyncio
+async def test_second_inflight_message_for_same_user_is_rejected(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import BusyError
+
+    settings = _settings(tmp_path)
+    settings.max_queued_per_user = 0
+    runtime = AgentRuntime(settings)
+    runtime._inflight_users[1] = 1
+    with pytest.raises(BusyError, match="user"):
+        await runtime.answer(1, "hello")
+
+
+@pytest.mark.asyncio
+async def test_turn_usage_is_recorded_in_store(tmp_path: Path) -> None:
+    from surf_pal_bot.users import UserStore
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = AgentRuntime(settings, user_store=store)
+    runtime._model = FakeModel("ok")
+    runtime._tools = []
+
+    await runtime.answer(42, "hi")
+
+    stats = store.stats()
+    assert stats["input_tokens_today"] == 1
+    assert stats["output_tokens_today"] == 1

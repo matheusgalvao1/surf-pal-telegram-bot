@@ -87,3 +87,51 @@ def test_prune_data_expires_old_usage_and_inactive_users_but_keeps_blocks(
     assert store.get_user(2) is None
     blocked = store.get_user(3)
     assert blocked is not None and blocked.blocked
+
+
+def test_burst_token_bucket_rejects_then_refills(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    store = UserStore(tmp_path / "bot.db")
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    kwargs = dict(burst_capacity=2, burst_window_seconds=60.0, now=now)
+
+    assert store.consume_message(1, **kwargs).allowed
+    assert store.consume_message(1, **kwargs).allowed
+    blocked = store.consume_message(1, **kwargs)
+    assert not blocked.allowed
+    assert blocked.reason == "burst"
+    assert blocked.retry_after_seconds == 30
+
+    later = store.consume_message(
+        1,
+        burst_capacity=2,
+        burst_window_seconds=60.0,
+        now=now + timedelta(seconds=31),
+    )
+    assert later.allowed
+
+
+def test_daily_and_global_caps_include_consumed_messages(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "bot.db")
+
+    assert store.consume_message(1, daily_cap=2).allowed
+    assert store.consume_message(1, daily_cap=2).allowed
+    capped = store.consume_message(1, daily_cap=2)
+    assert not capped.allowed and capped.reason == "daily"
+
+    assert store.consume_message(2, global_cap=3).allowed
+    global_capped = store.consume_message(3, global_cap=3)
+    assert not global_capped.allowed and global_capped.reason == "global"
+    assert store.stats()["messages_today"] == 3
+
+
+def test_record_usage_adds_tokens_and_tool_calls(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "bot.db")
+    store.record_message(5, day="2026-12-21")
+    store.record_usage(5, input_tokens=100, output_tokens=20, tool_calls=2, day="2026-12-21")
+    store.record_usage(5, input_tokens=50, output_tokens=10, day="2026-12-21")
+
+    stats = store.stats(day="2026-12-21")
+    assert stats["input_tokens_today"] == 150
+    assert stats["output_tokens_today"] == 30

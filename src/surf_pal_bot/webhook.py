@@ -34,8 +34,8 @@ KEEP_AWAKE_SECONDS = 20.0
 #: How often to look for in-flight turns while there are none.
 IDLE_TICK_SECONDS = 2.0
 #: How long a redeploy waits for a turn already being written. fly.toml gives
-#: the process 30 s before SIGKILL.
-SHUTDOWN_GRACE_SECONDS = 20.0
+#: the process 130 s before SIGKILL.
+SHUTDOWN_GRACE_SECONDS = 115.0
 #: Registering the webhook is a Telegram call; never let it hold boot hostage.
 TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 
