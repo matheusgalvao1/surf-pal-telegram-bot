@@ -167,8 +167,32 @@ class AgentRuntime:
                     await task
             raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
 
-    def reset(self, user_id: int) -> None:
-        """Forget one user's conversation, leaving the surf-pal cache alone."""
+    def _clear_session(self, user_id: int) -> None:
         session_dir = self.settings.sessions_dir / f"session_tg-{user_id}"
         shutil.rmtree(session_dir, ignore_errors=True)
-        self._locks.pop(user_id, None)
+
+    def _clear_user_data(self, user_id: int) -> None:
+        self._clear_session(user_id)
+        profile_dir = self.settings.profiles_dir / str(int(user_id))
+        if profile_dir.is_dir() and not profile_dir.is_symlink():
+            shutil.rmtree(profile_dir, ignore_errors=True)
+
+    def reset(self, user_id: int) -> None:
+        """Synchronous compatibility wrapper for clearing one conversation."""
+        self._clear_session(user_id)
+
+    async def reset_user(self, user_id: int) -> None:
+        """Forget one user's conversation, serialized against an active turn.
+
+        The per-user lock is kept afterward: siblings waiting on it must not
+        observe a new lock object while an old turn still holds the first one.
+        """
+        lock = self._locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(self._clear_session, user_id)
+
+    async def delete_user_data(self, user_id: int) -> None:
+        """Delete conversation and spot profile, serialized against active turns."""
+        lock = self._locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(self._clear_user_data, user_id)

@@ -1,4 +1,4 @@
-"""Telegram front end: allowlist, one agent turn per message.
+"""Telegram front end: open access, one agent turn per message.
 
 Delivery is a webhook on Fly (so the machine can stop between messages) and long
 polling locally, where there is no public URL to post to.
@@ -13,17 +13,20 @@ import logging
 import os
 import signal
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, Message
+from aiogram.types import BotCommand, Message, TelegramObject
 
 from .agent import AgentRuntime
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
+from .users import UserRecord, UserStore
 from .webhook import WEBHOOK_PATH, run_webhook
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,10 @@ BOOT_TIMEOUT_SECONDS = 120.0
 TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 
 RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
+DELETE_MESSAGE = (
+    "Deleted your conversation history and saved breaks. Usage counters are kept "
+    "briefly to prevent abuse. Send a message whenever you want to start again."
+)
 
 WELCOME = (
     "<b>Surf Pal</b>\n\n"
@@ -44,13 +51,71 @@ WELCOME = (
     "• <i>How's the surf today?</i>\n"
     "• <i>Is Praia do Rosa worth it on Saturday?</i>\n"
     "• <i>What's the tide doing this afternoon?</i>\n\n"
-    "/reset starts the conversation over. Your saved breaks and the forecast "
-    "cache are kept."
+    "/reset starts the conversation over. /delete removes your history and saved "
+    "breaks. /privacy explains what is stored."
+)
+
+PRIVACY_MESSAGE = (
+    "<b>Privacy</b>\n\n"
+    "Surf Pal stores your Telegram user id, saved surf spots and conversation "
+    "history on its server so it can answer you. Conversations are sent to "
+    "OpenRouter and the configured model provider to generate replies. Forecast "
+    "data comes from Open-Meteo and place lookups from OpenStreetMap/Nominatim.\n\n"
+    "Conversations untouched for 7 days are pruned. /reset clears the current "
+    "conversation; /delete removes your history and saved spots. Minimal usage "
+    "counters are kept briefly for abuse and cost control."
+)
+
+ABOUT_MESSAGE = (
+    "<b>About</b>\n\n"
+    "Surf Pal uses the surf-pal MCP server. Weather and marine data by "
+    "Open-Meteo (CC BY 4.0); place data © OpenStreetMap contributors."
 )
 
 
-def _is_allowed(user_id: int, allowed: frozenset[int]) -> bool:
-    return not allowed or user_id in allowed
+class PrivateChatMiddleware(BaseMiddleware):
+    """Only private chats are served; group chatter must not spend quota."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        chat = getattr(event, "chat", None)
+        if getattr(chat, "type", None) != "private":
+            logger.info(
+                "ignored non-private chat_id=%s type=%s",
+                getattr(chat, "id", None),
+                getattr(chat, "type", None),
+            )
+            return None
+        return await handler(event, data)
+
+
+async def admit_user(
+    message: Message,
+    settings: Settings,
+    store: UserStore,
+) -> UserRecord | None:
+    """Allow or deny a private-chat sender and provision them on first contact."""
+    user = message.from_user
+    if user is None or getattr(message.chat, "type", None) != "private":
+        return None
+
+    if not settings.allows(user.id):
+        logger.warning("rejected user_id=%s username=%s", user.id, user.username)
+        await message.answer(
+            f"This bot is private. Your Telegram user id is <code>{user.id}</code>."
+        )
+        return None
+
+    record = await asyncio.to_thread(store.ensure_user, user.id)
+    if record.blocked:
+        logger.warning("blocked user_id=%s", user.id)
+        await message.answer("This bot isn't available for your account.")
+        return None
+    return record
 
 
 async def _keep_typing(bot: Bot, chat_id: int) -> None:
@@ -73,60 +138,140 @@ async def _send_answer(message: Message, answer: str) -> None:
             await message.answer(chunk, parse_mode=None)
 
 
-def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
+def build_dispatcher(
+    settings: Settings,
+    runtime: AgentRuntime,
+    store: UserStore,
+) -> Dispatcher:
     dispatcher = Dispatcher()
+    dispatcher.message.outer_middleware(PrivateChatMiddleware())
     router = Router(name="surf-pal")
 
     @router.message(CommandStart())
     async def start(message: Message) -> None:
+        if await admit_user(message, settings, store) is None:
+            return
         await message.answer(WELCOME)
 
     @router.message(Command("help"))
     async def help_command(message: Message) -> None:
+        if await admit_user(message, settings, store) is None:
+            return
         await message.answer(WELCOME)
 
     @router.message(Command("whoami"))
     async def whoami(message: Message) -> None:
+        if await admit_user(message, settings, store) is None:
+            return
+        assert message.from_user is not None
         await message.answer(f"Your Telegram user id is <code>{message.from_user.id}</code>.")
 
     @router.message(Command("reset"))
     async def reset(message: Message) -> None:
-        user_id = message.from_user.id if message.from_user else None
-        logger.info("command=reset user_id=%s", user_id)
+        record = await admit_user(message, settings, store)
+        if record is None:
+            return
+        logger.info("command=reset user_id=%s", record.user_id)
         try:
-            if user_id is None:
-                raise ValueError("no user on the update")
-            await asyncio.to_thread(runtime.reset, user_id)
+            await runtime.reset_user(record.user_id)
         except Exception:
-            logger.exception("reset failed user_id=%s", user_id)
+            logger.exception("reset failed user_id=%s", record.user_id)
             await message.answer("Couldn't clear that one — try again?")
             return
         await message.answer(RESET_MESSAGE)
 
+    @router.message(Command("delete"))
+    async def delete(message: Message) -> None:
+        record = await admit_user(message, settings, store)
+        if record is None:
+            return
+        logger.info("command=delete user_id=%s", record.user_id)
+        try:
+            await runtime.delete_user_data(record.user_id)
+            await asyncio.to_thread(store.mark_deleted, record.user_id)
+        except Exception:
+            logger.exception("delete failed user_id=%s", record.user_id)
+            await message.answer("Couldn't delete that data — try again?")
+            return
+        await message.answer(DELETE_MESSAGE)
+
+    @router.message(Command("privacy"))
+    async def privacy(message: Message) -> None:
+        if await admit_user(message, settings, store) is None:
+            return
+        await message.answer(PRIVACY_MESSAGE)
+
+    @router.message(Command("about"))
+    async def about(message: Message) -> None:
+        if await admit_user(message, settings, store) is None:
+            return
+        await message.answer(ABOUT_MESSAGE)
+
+    @router.message(Command("stats"))
+    async def stats(message: Message) -> None:
+        record = await admit_user(message, settings, store)
+        if record is None:
+            return
+        if not settings.is_admin(record.user_id):
+            await message.answer("Admin only.")
+            return
+        values = await asyncio.to_thread(store.stats)
+        await message.answer(
+            "<b>Stats</b>\n"
+            f"Users: {values['users_total']} total, {values['users_active_today']} active today, "
+            f"{values['users_blocked']} blocked\n"
+            f"Messages: {values['messages_today']} today, {values['messages_total']} total"
+        )
+
+    async def set_blocked(message: Message, *, blocked: bool) -> None:
+        record = await admit_user(message, settings, store)
+        if record is None:
+            return
+        if not settings.is_admin(record.user_id):
+            await message.answer("Admin only.")
+            return
+        parts = (message.text or "").split()
+        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+            await message.answer("Usage: /block &lt;telegram_user_id&gt;")
+            return
+        target = int(parts[1])
+        if settings.is_admin(target):
+            await message.answer("Can't block an admin.")
+            return
+        await asyncio.to_thread(store.set_blocked, target, blocked)
+        logger.info(
+            "command=%s admin_id=%s target_id=%s",
+            "block" if blocked else "unblock",
+            record.user_id,
+            target,
+        )
+        state = "blocked" if blocked else "unblocked"
+        await message.answer(f"User <code>{target}</code> is now {state}.")
+
+    @router.message(Command("block"))
+    async def block(message: Message) -> None:
+        await set_blocked(message, blocked=True)
+
+    @router.message(Command("unblock"))
+    async def unblock(message: Message) -> None:
+        await set_blocked(message, blocked=False)
+
     @router.message(F.text)
     async def on_text(message: Message, bot: Bot) -> None:
-        user = message.from_user
-        if user is None or not _is_allowed(user.id, settings.allowlist):
-            logger.warning(
-                "rejected user_id=%s username=%s",
-                getattr(user, "id", None),
-                getattr(user, "username", None),
-            )
-            await message.answer(
-                f"This bot is private. Your Telegram user id is "
-                f"<code>{getattr(user, 'id', 'unknown')}</code>."
-            )
+        record = await admit_user(message, settings, store)
+        if record is None:
             return
-
-        logger.info("message user_id=%s chars=%d", user.id, len(message.text or ""))
+        assert message.from_user is not None
+        await asyncio.to_thread(store.record_message, record.user_id)
+        logger.info("message user_id=%s chars=%d", record.user_id, len(message.text or ""))
         typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
         try:
-            answer = await runtime.answer(message.from_user.id, message.text)
+            answer = await runtime.answer(record.user_id, message.text)
         except TimeoutError:
-            logger.warning("agent timed out user_id=%s", message.from_user.id)
+            logger.warning("agent timed out user_id=%s", record.user_id)
             answer = "That one timed out. Try again, or ask a narrower question."
         except Exception:
-            logger.exception("agent failed user_id=%s", message.from_user.id)
+            logger.exception("agent failed user_id=%s", record.user_id)
             answer = "Something broke on my side. Try again in a moment."
         finally:
             typing.cancel()
@@ -140,8 +285,9 @@ def build_dispatcher(settings: Settings, runtime: AgentRuntime) -> Dispatcher:
     @router.message()
     async def on_other(message: Message) -> None:
         logger.info("unhandled update chat_id=%s type=%s", message.chat.id, message.content_type)
-        if message.from_user and _is_allowed(message.from_user.id, settings.allowlist):
-            await message.answer("Send me a text question about a surf break.")
+        if await admit_user(message, settings, store) is None:
+            return
+        await message.answer("Send me a text question about a surf break.")
 
     dispatcher.include_router(router)
     return dispatcher
@@ -179,10 +325,24 @@ async def run(settings: Settings) -> None:
         faulthandler.cancel_dump_traceback_later()
         logger.info("boot complete in %.1fs", time.monotonic() - started)
 
-    if not settings.allowlist and os.getenv("FLY_APP_NAME"):
+    if (
+        settings.telegram_access_mode == "allowlist"
+        and not settings.allowlist
+        and not settings.admins
+        and os.getenv("FLY_APP_NAME")
+    ):
         raise SystemExit(
-            "Refusing to run on Fly without TELEGRAM_ALLOWED_USER_IDS: this bot "
-            "spends a shared forecast-provider quota. Set it with `fly secrets set`."
+            "Refusing to run allowlist mode on Fly without TELEGRAM_ALLOWED_USER_IDS "
+            "or TELEGRAM_ADMIN_USER_IDS: set one with `fly secrets set`, or use "
+            "TELEGRAM_ACCESS_MODE=open."
+        )
+    if settings.telegram_access_mode == "open":
+        logger.warning("access_mode=open: any private-chat Telegram user will be auto-provisioned")
+    else:
+        logger.info(
+            "access_mode=allowlist allowed=%d admins=%d",
+            len(settings.allowlist),
+            len(settings.admins),
         )
 
     webhook_url = resolve_webhook_url(settings)
@@ -190,6 +350,7 @@ async def run(settings: Settings) -> None:
 
     runtime = AgentRuntime(settings)
     await asyncio.to_thread(runtime.start)
+    store = UserStore(settings.db_path)
     logger.info("agent runtime ready")
 
     bot = Bot(
@@ -199,7 +360,7 @@ async def run(settings: Settings) -> None:
             link_preview_is_disabled=True,
         ),
     )
-    dispatcher = build_dispatcher(settings, runtime)
+    dispatcher = build_dispatcher(settings, runtime, store)
 
     async def register_commands() -> None:
         await asyncio.wait_for(
@@ -207,6 +368,9 @@ async def run(settings: Settings) -> None:
                 [
                     BotCommand(command="start", description="What this bot does"),
                     BotCommand(command="reset", description="Start the conversation over"),
+                    BotCommand(command="delete", description="Delete history and saved spots"),
+                    BotCommand(command="privacy", description="What data is stored"),
+                    BotCommand(command="about", description="Data sources and attribution"),
                     BotCommand(command="whoami", description="Show your Telegram user id"),
                 ]
             ),

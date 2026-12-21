@@ -123,14 +123,14 @@ def test_blank_provider_and_source_fall_back_to_defaults() -> None:
 
 
 def _base_settings(**overrides) -> Settings:
-    return Settings(
-        _env_file=None,
-        telegram_bot_token="1:abc",
-        telegram_allowed_user_ids="",
-        openrouter_api_key="sk-or-x",
-        stormglass_api_key="sg-x",
-        **overrides,
-    )
+    values = {
+        "telegram_bot_token": "1:abc",
+        "telegram_allowed_user_ids": "",
+        "openrouter_api_key": "sk-or-x",
+        "stormglass_api_key": "sg-x",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
 
 
 def test_no_webhook_secret_means_long_polling(monkeypatch) -> None:
@@ -155,3 +155,47 @@ def test_explicit_public_url_wins_and_loses_its_slash(monkeypatch) -> None:
     monkeypatch.setenv("FLY_APP_NAME", "surf-pal-bot")
     settings = _base_settings(webhook_base_url="https://bot.example.com/")
     assert settings.public_base_url == "https://bot.example.com"
+
+
+def test_open_access_is_the_default_and_admins_are_parsed() -> None:
+    settings = _base_settings(telegram_admin_user_ids="1, 2")
+    assert settings.telegram_access_mode == "open"
+    assert settings.admins == frozenset({1, 2})
+    assert settings.allows(12345)
+    assert settings.is_admin(1)
+    assert not settings.is_admin(12345)
+
+
+def test_allowlist_mode_limits_users_except_admins() -> None:
+    settings = _base_settings(
+        telegram_access_mode="allowlist",
+        telegram_allowed_user_ids="10, 20",
+        telegram_admin_user_ids="99",
+    )
+    assert settings.allows(10)
+    assert settings.allows(99)
+    assert not settings.allows(12345)
+
+
+def test_telegram_deployment_defaults_to_metric_units() -> None:
+    settings = _base_settings()
+    assert settings.surf_pal_units == "metric"
+    assert settings.mcp_env()["SURF_PAL_UNITS"] == "metric"
+
+
+def test_contact_email_is_optional_and_forwarded_to_mcp() -> None:
+    without = _base_settings()
+    assert "SURF_PAL_CONTACT_EMAIL" not in without.mcp_env()
+
+    with_email = _base_settings(surf_pal_contact_email="ops@example.com")
+    assert with_email.mcp_env()["SURF_PAL_CONTACT_EMAIL"] == "ops@example.com"
+
+    blank = _base_settings(surf_pal_contact_email="   ")
+    assert blank.surf_pal_contact_email is None
+    assert "SURF_PAL_CONTACT_EMAIL" not in blank.mcp_env()
+
+
+def test_state_paths_live_under_the_data_dir(tmp_path) -> None:
+    settings = _base_settings(data_dir=tmp_path / "data")
+    assert settings.db_path == tmp_path / "data" / "bot.db"
+    assert settings.profiles_dir == tmp_path / "data" / "profiles"

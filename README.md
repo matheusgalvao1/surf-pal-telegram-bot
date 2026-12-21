@@ -22,14 +22,20 @@ uv run surf-pal-bot
 | Variable | Required? | Where to get it |
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | yes | [@BotFather](https://t.me/BotFather) → `/newbot` |
-| `TELEGRAM_ALLOWED_USER_IDS` | yes on Fly, optional locally | send `/whoami` to your bot |
+| `TELEGRAM_ACCESS_MODE` | optional; default `open` | `open` auto-provisions private chats; `allowlist` is an emergency lockdown |
+| `TELEGRAM_ADMIN_USER_IDS` | recommended | comma-separated ids allowed to use `/stats`, `/block`, `/unblock` |
+| `TELEGRAM_ALLOWED_USER_IDS` | only in `allowlist` mode | send `/whoami` to your bot to discover an id |
 | `OPENROUTER_API_KEY` | yes | <https://openrouter.ai/keys> |
 | `SURF_PAL_PROVIDER` | optional; default `stormglass` | set `openmeteo` for keyless forecasts |
 | `STORMGLASS_API_KEY` | only for Stormglass | <https://stormglass.io> (free tier) |
+| `SURF_PAL_UNITS` | optional; Telegram default `metric` | `metric`, `imperial` or `surf` |
+| `SURF_PAL_CONTACT_EMAIL` | recommended for OSM | contact address appended to the geocoder User-Agent |
 
 `MODEL_ID` is any slug from <https://openrouter.ai/models>. With
 `SURF_PAL_PROVIDER=openmeteo`, no forecast API key is needed; Surf Pal uses
-Open-Meteo's keyless 10,000 calls/day tier with a 7-day horizon.
+Open-Meteo's keyless 10,000 calls/day tier with a 7-day horizon. Telegram
+replies default to metric units (m, m/s, °C) and derive each break's local
+timezone from its coordinates, falling back to `SURF_PAL_TIMEZONE`.
 
 ## Deploy
 
@@ -38,10 +44,12 @@ fly launch --no-deploy --copy-config --name surf-pal-bot
 fly volumes create surf_pal_data --size 1 --region gru
 fly secrets set \
   TELEGRAM_BOT_TOKEN=... \
-  TELEGRAM_ALLOWED_USER_IDS=... \
+  TELEGRAM_ACCESS_MODE=open \
+  TELEGRAM_ADMIN_USER_IDS=... \
   OPENROUTER_API_KEY=... \
   WEBHOOK_SECRET=$(openssl rand -hex 32) \
-  SURF_PAL_PROVIDER=openmeteo
+  SURF_PAL_PROVIDER=openmeteo \
+  SURF_PAL_UNITS=metric
 # For Stormglass instead, set SURF_PAL_PROVIDER=stormglass and add STORMGLASS_API_KEY=...
 fly deploy
 ```
@@ -52,9 +60,12 @@ every call, and anything else gets a 403. Leave it unset locally and the bot
 polls, which needs no public URL — but on Fly it refuses to boot without one,
 because an autostopping machine cannot poll.
 
-The volume at `/data` holds forecast snapshots, saved breaks and chat history.
-Without it, every deploy re-spends a forecast request per spot. The bot refuses
-to boot on Fly with an empty allowlist.
+The volume at `/data` holds forecast snapshots, saved breaks, SQLite user/usage
+state and chat history. Without it, every deploy re-spends a forecast request
+per spot. Open mode auto-provisions any private-chat Telegram user; commands
+like `/start`, `/reset`, `/delete`, `/privacy`, `/about` and `/whoami` are
+covered by the same admission check. Group chats are ignored. If abuse appears,
+switch `TELEGRAM_ACCESS_MODE=allowlist` and set `TELEGRAM_ALLOWED_USER_IDS`.
 
 ## Cost
 
@@ -106,9 +117,10 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
   bathymetry.
 
 Surf Pal caches each spot snapshot for 3 hours (with a 48-hour stale fallback),
-so repeat questions about the same break are free. This is a single-user bot by
-design. Forecast data comes from the selected provider (Open-Meteo data is CC BY
-4.0); place lookups use OpenStreetMap/Nominatim.
+so repeat questions about the same break are free. Forecast data comes from the
+selected provider (Open-Meteo data is CC BY 4.0); place lookups use
+OpenStreetMap/Nominatim. Open access is per-user at the bot layer; per-user
+spot profiles and stricter usage caps are being added for scale.
 
 ## Development
 
