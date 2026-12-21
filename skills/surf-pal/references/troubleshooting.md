@@ -53,11 +53,15 @@ stop; do not estimate conditions from memory.
 
 ## `surf_forecast` problems
 
-* A `422` mentioning coordinates usually means the point is on land. Run
+* `422` mentioning coordinates usually means the point is on land. Run
   `describe_spot` and use a beach candidate, or ask for a point in the water.
 * "No forecast hours" means the API returned nothing for that point and window.
   Check the coordinates first, then the dates.
-* `hours` above 360 is rejected; Stormglass stops at 15 days.
+* `hours` above 360 is rejected; Stormglass stops at 15 days, Open-Meteo at 7
+  days (168 h).
+* A Stormglass-only tool (`find_tide_stations`, `fetch_point_data`) fails with
+  "does not support" when Open-Meteo is configured. Use a supported tool or ask
+  the user to switch providers.
 * Passing both `spot` and `lat`/`lng` is an error. Pick one.
 * An unknown spot name is an error, not a silent fallback. Run `list_spots`,
   `find_spot`, or ask which break they mean.
@@ -77,19 +81,22 @@ stop; do not estimate conditions from memory.
 
 ## Tides
 
-* Tide comes from the nearest station and is not modelled by the wave forecast.
-  Never derive high tide from `sea_level` in a forecast row; it is a small residual.
+* On Stormglass, tide comes from the nearest station (`basis: "api"`). On
+  Open-Meteo, `tide_extremes` is derived from modelled sea level
+  (`basis: "derived"`) and there is no station - treat it as approximate near
+  coasts. Never derive high tide from `sea_level` in a forecast row; it is a small
+  residual.
 * A `caveat` appears when the station is more than 40 km away. Pass it on: the
   timing is approximate at that distance.
 * `datum` changes the reference level (`MSL`, `MLLW`, `LAT`, …). Keep the same
-  datum when comparing two tide calls.
+  datum when comparing two tide calls; Open-Meteo supports `MSL` only.
 
 ## Stale data and quota
 
 * `data.stale: true` means the API was unavailable or out of quota. Say how old the
   data is; do not present it as current.
-* `quota: null` on a cached reply is normal. `check_api_key` gives the real number
-  for free.
+* `quota: null` on a cached reply is normal (and always `null` on Open-Meteo).
+  `check_api_key` confirms Stormglass quota or Open-Meteo reachability for free.
 * After 48 hours without a successful fetch, the snapshot is no longer served. The
   error is intentional; do not try to work around it.
 

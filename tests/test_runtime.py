@@ -14,6 +14,7 @@ PROMPT = Path(__file__).resolve().parents[1] / "prompt" / "system.md"
 
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="",
         openrouter_api_key="sk-or-x",
@@ -67,6 +68,7 @@ async def test_reset_only_drops_conversation_state(tmp_path: Path) -> None:
 
 def test_window_and_context_limit_come_from_settings(tmp_path: Path) -> None:
     settings = Settings(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="",
         openrouter_api_key="sk-or-x",

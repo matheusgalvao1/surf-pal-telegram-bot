@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from surf_pal_bot.config import Settings
 from surf_pal_bot.skill import build_reference_tool
 
@@ -39,6 +42,7 @@ def test_unknown_reference_lists_available() -> None:
 
 def test_allowlist_parses_comma_separated_ids() -> None:
     settings = Settings(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="12, 34 ,56",
         openrouter_api_key="sk-or-x",
@@ -49,6 +53,7 @@ def test_allowlist_parses_comma_separated_ids() -> None:
 
 def test_mcp_env_points_state_at_data_dir() -> None:
     settings = Settings(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="",
         openrouter_api_key="sk-or-x",
@@ -59,10 +64,67 @@ def test_mcp_env_points_state_at_data_dir() -> None:
     assert env["SURF_PAL_CACHE_DIR"].startswith("/data/cache")
     assert env["SURF_PAL_SPOTS_FILE"].startswith("/data/spots.json")
     assert env["STORMGLASS_API_KEY"] == "sg-x"
+    assert env["SURF_PAL_PROVIDER"] == "stormglass"
+    assert env["SURF_PAL_SOURCE"] == "all"
+
+
+def test_openmeteo_provider_needs_no_stormglass_key() -> None:
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        surf_pal_provider="open-meteo",
+        surf_pal_source="ecmwf_wam",
+    )
+    assert settings.surf_pal_provider == "openmeteo"
+    env = settings.mcp_env()
+    assert env["SURF_PAL_PROVIDER"] == "openmeteo"
+    assert env["SURF_PAL_SOURCE"] == "ecmwf_wam"
+    assert "STORMGLASS_API_KEY" not in env
+
+
+def test_stormglass_provider_requires_an_api_key() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            telegram_bot_token="1:abc",
+            telegram_allowed_user_ids="",
+            openrouter_api_key="sk-or-x",
+            surf_pal_provider="stormglass",
+        )
+
+
+def test_blank_stormglass_key_is_unset_for_openmeteo() -> None:
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        surf_pal_provider="openmeteo",
+        stormglass_api_key="",
+    )
+    assert settings.stormglass_api_key is None
+    assert "STORMGLASS_API_KEY" not in settings.mcp_env()
+
+
+def test_blank_provider_and_source_fall_back_to_defaults() -> None:
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="1:abc",
+        telegram_allowed_user_ids="",
+        openrouter_api_key="sk-or-x",
+        stormglass_api_key="sg-x",
+        surf_pal_provider="",
+        surf_pal_source="",
+    )
+    assert settings.surf_pal_provider == "stormglass"
+    assert settings.surf_pal_source == "all"
 
 
 def _base_settings(**overrides) -> Settings:
     return Settings(
+        _env_file=None,
         telegram_bot_token="1:abc",
         telegram_allowed_user_ids="",
         openrouter_api_key="sk-or-x",

@@ -14,19 +14,22 @@ around the clock.
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```sh
-cp .env.example .env    # fill in the four required values
+cp .env.example .env    # fill in the required values
 uv sync
 uv run surf-pal-bot
 ```
 
-| Variable | Where to get it |
-| --- | --- |
-| `TELEGRAM_BOT_TOKEN` | [@BotFather](https://t.me/BotFather) → `/newbot` |
-| `TELEGRAM_ALLOWED_USER_IDS` | send `/whoami` to your bot |
-| `OPENROUTER_API_KEY` | <https://openrouter.ai/keys> |
-| `STORMGLASS_API_KEY` | <https://stormglass.io> (free tier) |
+| Variable | Required? | Where to get it |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | yes | [@BotFather](https://t.me/BotFather) → `/newbot` |
+| `TELEGRAM_ALLOWED_USER_IDS` | yes on Fly, optional locally | send `/whoami` to your bot |
+| `OPENROUTER_API_KEY` | yes | <https://openrouter.ai/keys> |
+| `SURF_PAL_PROVIDER` | optional; default `stormglass` | set `openmeteo` for keyless forecasts |
+| `STORMGLASS_API_KEY` | only for Stormglass | <https://stormglass.io> (free tier) |
 
-`MODEL_ID` is any slug from <https://openrouter.ai/models>.
+`MODEL_ID` is any slug from <https://openrouter.ai/models>. With
+`SURF_PAL_PROVIDER=openmeteo`, no forecast API key is needed; Surf Pal uses
+Open-Meteo's keyless 10,000 calls/day tier with a 7-day horizon.
 
 ## Deploy
 
@@ -37,8 +40,9 @@ fly secrets set \
   TELEGRAM_BOT_TOKEN=... \
   TELEGRAM_ALLOWED_USER_IDS=... \
   OPENROUTER_API_KEY=... \
-  STORMGLASS_API_KEY=... \
-  WEBHOOK_SECRET=$(openssl rand -hex 32)
+  WEBHOOK_SECRET=$(openssl rand -hex 32) \
+  SURF_PAL_PROVIDER=openmeteo
+# For Stormglass instead, set SURF_PAL_PROVIDER=stormglass and add STORMGLASS_API_KEY=...
 fly deploy
 ```
 
@@ -49,7 +53,7 @@ polls, which needs no public URL — but on Fly it refuses to boot without one,
 because an autostopping machine cannot poll.
 
 The volume at `/data` holds forecast snapshots, saved breaks and chat history.
-Without it, every deploy re-spends a Stormglass credit per spot. The bot refuses
+Without it, every deploy re-spends a forecast request per spot. The bot refuses
 to boot on Fly with an empty allowlist.
 
 ## Cost
@@ -89,11 +93,22 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
 - One machine only — file-based sessions and a single volume don't scale
   sideways.
 
-## Quota
+## Quota and providers
 
-Stormglass free tier is 10 requests/day for the *whole bot*. Surf Pal fetches 240
-hours at once and reuses the snapshot for 3 hours, so a normal day costs one or
-two requests per break. This is a single-user bot by design.
+`SURF_PAL_PROVIDER` selects the forecast backend:
+
+- **Open-Meteo** (`openmeteo`, keyless): 10,000 calls/day, 7-day horizon, 2 calls
+  per forecast fetch. Supports forecasts, modelled sea level, derived tide
+  extremes, sunrise/sunset and land elevation; no `fetch_point_data`, tide
+  stations or moon phases.
+- **Stormglass** (`stormglass`, default): 10 requests/day on the free tier and a
+  15-day horizon. Supports station tides, raw point data, moon phases and
+  bathymetry.
+
+Surf Pal caches each spot snapshot for 3 hours (with a 48-hour stale fallback),
+so repeat questions about the same break are free. This is a single-user bot by
+design. Forecast data comes from the selected provider (Open-Meteo data is CC BY
+4.0); place lookups use OpenStreetMap/Nominatim.
 
 ## Development
 

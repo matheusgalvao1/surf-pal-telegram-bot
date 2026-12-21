@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -54,7 +54,13 @@ class Settings(BaseSettings):
     port: int = 8080
 
     # --- surf-pal MCP server -------------------------------------------
-    stormglass_api_key: SecretStr
+    #: Forecast provider: stormglass (default, needs STORMGLASS_API_KEY) or
+    #: openmeteo (keyless).
+    surf_pal_provider: Literal["stormglass", "openmeteo"] = "stormglass"
+    #: Provider-specific model selection (default "all").
+    surf_pal_source: str = "all"
+    #: Only required when surf_pal_provider is "stormglass".
+    stormglass_api_key: SecretStr | None = None
     surf_pal_timezone: str = "America/Sao_Paulo"
     surf_pal_units: str = "surf"
     #: Override the MCP server binary. Auto-detected from the venv when unset.
@@ -81,13 +87,36 @@ class Settings(BaseSettings):
     def _strip_model(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("webhook_secret", "webhook_base_url", mode="before")
+    @field_validator("surf_pal_provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower().replace("-", "") or "stormglass"
+        return value
+
+    @field_validator("surf_pal_source", mode="before")
+    @classmethod
+    def _normalize_source(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or "all"
+        return value
+
+    @field_validator("webhook_secret", "webhook_base_url", "stormglass_api_key", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         """An empty env var means "not configured", not an empty secret."""
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @model_validator(mode="after")
+    def _require_stormglass_key(self) -> Settings:
+        if self.surf_pal_provider == "stormglass" and self.stormglass_api_key is None:
+            raise ValueError(
+                "STORMGLASS_API_KEY is required when SURF_PAL_PROVIDER=stormglass. "
+                "Set the key or choose SURF_PAL_PROVIDER=openmeteo."
+            )
+        return self
 
     @property
     def sessions_dir(self) -> Path:
@@ -117,12 +146,17 @@ class Settings(BaseSettings):
         """Environment for the surf-pal subprocess.
 
         The cache and spots live on the volume: without this every redeploy
-        throws away the forecast snapshots and burns a Stormglass credit per spot.
+        throws away the forecast snapshots and spends forecast-provider quota
+        per spot.
         """
-        return {
-            "STORMGLASS_API_KEY": self.stormglass_api_key.get_secret_value(),
+        env = {
+            "SURF_PAL_PROVIDER": self.surf_pal_provider,
+            "SURF_PAL_SOURCE": self.surf_pal_source,
             "SURF_PAL_TIMEZONE": self.surf_pal_timezone,
             "SURF_PAL_UNITS": self.surf_pal_units,
             "SURF_PAL_CACHE_DIR": str(self.snapshot_dir.resolve()),
             "SURF_PAL_SPOTS_FILE": str(self.spots_file.resolve()),
         }
+        if self.stormglass_api_key is not None:
+            env["STORMGLASS_API_KEY"] = self.stormglass_api_key.get_secret_value()
+        return env
