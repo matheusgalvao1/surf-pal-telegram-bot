@@ -19,6 +19,8 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Update
 from aiohttp import ClientSession, ClientTimeout, web
 
+from .inbox import PendingInbox
+
 logger = logging.getLogger(__name__)
 
 #: Telegram posts updates here. Anything else is a 404.
@@ -69,8 +71,9 @@ def build_app(
     secret: str,
     *,
     max_pending_updates: int = 1000,
+    inbox: PendingInbox | None = None,
 ) -> web.Application:
-    """An aiohttp app that acks accepted updates and answers in the background."""
+    """An aiohttp app that persists, acks and answers accepted updates."""
     seen = RecentUpdates()
     tasks: set[asyncio.Task[None]] = set()
     accepting = [True]
@@ -78,11 +81,34 @@ def build_app(
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
+    def mark_done(update_id: int) -> None:
+        if inbox is None:
+            return
+        try:
+            inbox.remove(update_id)
+        except Exception:
+            logger.exception("could not clear pending update_id=%s", update_id)
+
     async def feed(update: Update) -> None:
+        completed = False
         try:
             await dispatcher.feed_update(bot, update)
+            completed = True
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception("failed to handle update_id=%s", update.update_id)
+            completed = True
+        if completed:
+            mark_done(update.update_id)
+
+    def schedule(update: Update, *, seen_update: bool = False) -> asyncio.Task[None]:
+        if not seen_update:
+            seen.first_sighting(update.update_id)
+        task = asyncio.create_task(feed(update))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
 
     async def handle(request: web.Request) -> web.Response:
         # Telegram echoes the secret we gave set_webhook, which is the whole
@@ -97,6 +123,10 @@ def build_app(
         except ValueError:
             logger.warning("malformed update body from %s", request.remote)
             return web.Response(status=400)
+        # Parsing the body yields control to the event loop: re-check admission
+        # immediately before dedupe/persistence/acknowledgement.
+        if not accepting[0]:
+            return web.Response(status=503, headers={"Retry-After": "5"})
 
         if seen.contains(update.update_id):
             logger.info("duplicate update_id=%s ignored", update.update_id)
@@ -104,15 +134,25 @@ def build_app(
         if len(tasks) >= max_pending_updates:
             logger.warning("ingress full pending=%d update_id=%s", len(tasks), update.update_id)
             return web.Response(status=503, headers={"Retry-After": "5"})
+        if inbox is not None:
+            try:
+                inserted = await asyncio.to_thread(
+                    inbox.add, update.update_id, update.model_dump_json()
+                )
+            except Exception:
+                logger.exception("could not persist update_id=%s", update.update_id)
+                return web.Response(status=503, headers={"Retry-After": "5"})
+            if not inserted:
+                logger.info("duplicate update_id=%s ignored", update.update_id)
+                seen.first_sighting(update.update_id)
+                return web.json_response({"ok": True})
         if not seen.first_sighting(update.update_id):
             logger.info("duplicate update_id=%s ignored", update.update_id)
             return web.json_response({"ok": True})
 
-        # Answer Telegram now, not in 40 seconds: it re-posts anything it is kept
-        # waiting for, and a re-post we already acknowledged would be a double reply.
-        task = asyncio.create_task(feed(update))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        # Answer Telegram now, not in 40 seconds: the update is persisted and
+        # processed in the background; Telegram retries non-200 responses.
+        schedule(update, seen_update=True)
         return web.json_response({"ok": True})
 
     app = web.Application()
@@ -120,6 +160,20 @@ def build_app(
     app.router.add_post(WEBHOOK_PATH, handle)
     app[TASKS_KEY] = tasks
     app[ACCEPTING_KEY] = accepting
+
+    if inbox is not None:
+        for update_id, payload in inbox.pending():
+            try:
+                update = Update.model_validate_json(payload)
+            except ValueError:
+                logger.error("dropping unreadable pending update_id=%s", update_id)
+                mark_done(update_id)
+                continue
+            if seen.contains(update.update_id):
+                mark_done(update_id)
+                continue
+            seen.first_sighting(update.update_id)
+            schedule(update, seen_update=True)
     return app
 
 
@@ -152,6 +206,7 @@ async def run_webhook(
     port: int = 8080,
     keep_awake: bool = True,
     max_pending_updates: int = 1000,
+    inbox: PendingInbox | None = None,
     on_listening: Callable[[], Awaitable[None]] | None = None,
     on_ready: Callable[[], None] | None = None,
 ) -> None:
@@ -161,7 +216,13 @@ async def run_webhook(
     machine is woken by Telegram posting to it, so deleting the registration would
     leave the bot unreachable until the next deploy.
     """
-    app = build_app(bot, dispatcher, secret, max_pending_updates=max_pending_updates)
+    app = build_app(
+        bot,
+        dispatcher,
+        secret,
+        max_pending_updates=max_pending_updates,
+        inbox=inbox,
+    )
     tasks = app[TASKS_KEY]
     accepting = app[ACCEPTING_KEY]
     pinger = (

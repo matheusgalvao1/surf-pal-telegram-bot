@@ -185,3 +185,16 @@ def test_opens_older_database_and_adds_new_rate_limit_state(tmp_path: Path) -> N
     assert store.get_user(7) is not None
     assert store.stats(day="2026-12-21")["messages_today"] == 2
     assert store.consume_message(7, burst_capacity=1, burst_window_seconds=60).allowed
+
+
+def test_block_check_and_quota_charge_are_atomic_in_one_transaction(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "bot.db")
+    store.set_blocked(7, True)
+
+    blocked = store.consume_message(7, daily_cap=5)
+    assert not blocked.allowed and blocked.reason == "blocked"
+    assert store.stats()["messages_today"] == 0
+
+    admin_allowed = store.consume_message(7, daily_cap=5, allow_blocked=True)
+    assert admin_allowed.allowed
+    assert store.stats()["messages_today"] == 1

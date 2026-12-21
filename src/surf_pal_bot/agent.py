@@ -280,8 +280,10 @@ class AgentRuntime:
             done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
             if task in done:
                 result = task.result()
-                await self._record_usage(user_id, result)
+                # Mark recorded before awaiting: cancelling the await does not
+                # stop the SQLite worker thread, and finally must not write twice.
                 recorded = True
+                await self._record_usage(user_id, result)
                 return str(result).strip()
 
             # Ask the run to stop where it is, rather than yanking the coroutine:

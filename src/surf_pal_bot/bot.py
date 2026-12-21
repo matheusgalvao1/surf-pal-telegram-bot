@@ -26,6 +26,7 @@ from aiogram.types import BotCommand, Message, TelegramObject
 from .agent import AgentRuntime, BusyError, QuotaExceeded, TurnRejected
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
+from .inbox import PendingInbox
 from .users import LimitDecision, UserRecord, UserStore
 from .webhook import WEBHOOK_PATH, run_webhook
 
@@ -359,10 +360,7 @@ def build_dispatcher(
             return
 
         async def prepare_turn() -> None:
-            # Re-check the block and charge quota only once a turn slot exists.
-            current = await asyncio.to_thread(store.get_user, record.user_id)
-            if current is not None and current.blocked and not settings.is_admin(record.user_id):
-                raise TurnRejected("blocked")
+            # Re-check block and charge quota atomically once a turn slot exists.
             decision = await asyncio.to_thread(
                 store.consume_message,
                 record.user_id,
@@ -370,8 +368,11 @@ def build_dispatcher(
                 global_cap=settings.global_daily_messages,
                 burst_capacity=settings.user_burst_messages,
                 burst_window_seconds=settings.user_burst_window_seconds,
+                allow_blocked=settings.is_admin(record.user_id),
             )
             if not decision.allowed:
+                if decision.reason == "blocked":
+                    raise TurnRejected("blocked")
                 raise QuotaExceeded(decision)
 
         logger.info("message user_id=%s chars=%d", record.user_id, len(text))
@@ -531,6 +532,7 @@ async def run(settings: Settings) -> None:
     logger.info("starting delivery=%s", "webhook" if webhook_url else "long polling")
 
     store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
     pruned = await asyncio.to_thread(store.prune_data, settings.data_retention_days)
     if pruned["usage_rows"] or pruned["users"]:
         logger.info(
@@ -593,6 +595,7 @@ async def run(settings: Settings) -> None:
                 stop=stop,
                 port=settings.port,
                 max_pending_updates=settings.max_pending_updates,
+                inbox=inbox,
                 on_listening=register_commands,
                 on_ready=boot_complete,
             )

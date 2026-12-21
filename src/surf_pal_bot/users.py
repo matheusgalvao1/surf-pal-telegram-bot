@@ -195,6 +195,7 @@ class UserStore:
         burst_capacity: int = 0,
         burst_window_seconds: float = 60.0,
         now: datetime | None = None,
+        allow_blocked: bool = False,
     ) -> LimitDecision:
         """Atomically check limits and count one accepted message.
 
@@ -209,6 +210,13 @@ class UserStore:
             conn.execute("BEGIN IMMEDIATE")
             # Sample the clock after taking the write lock so concurrent
             # transactions cannot store timestamps out of order.
+            if not allow_blocked:
+                user_row = conn.execute(
+                    "SELECT blocked_at FROM users WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if user_row is not None and user_row["blocked_at"] is not None:
+                    conn.commit()
+                    return LimitDecision(False, "blocked")
             current = now or datetime.now(UTC)
             day = current.date().isoformat()
             if daily_cap > 0:

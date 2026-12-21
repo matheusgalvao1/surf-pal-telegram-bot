@@ -217,3 +217,33 @@ async def test_prune_sessions_skips_active_user_and_removes_idle(tmp_path: Path)
     assert removed == ["session_tg-2"]
     assert (root / "session_tg-1").is_dir()
     assert not (root / "session_tg-2").exists()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_usage_write_does_not_double_count(tmp_path: Path) -> None:
+    import threading
+
+    class SlowStore:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def record_usage(self, user_id: int, **kwargs: object) -> None:
+            self.calls += 1
+            self.entered.set()
+            self.release.wait(timeout=2)
+
+    store = SlowStore()
+    settings = _settings(tmp_path)
+    runtime = AgentRuntime(settings, user_store=store)  # type: ignore[arg-type]
+    runtime._model = FakeModel("ok")
+    runtime._tools = []
+
+    task = asyncio.create_task(runtime.answer(42, "hi"))
+    assert await asyncio.to_thread(store.entered.wait, 2)
+    task.cancel()
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert store.calls == 1
