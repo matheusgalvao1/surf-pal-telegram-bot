@@ -324,18 +324,20 @@ def build_dispatcher(
         logger.info("command=reset user_id=%s", record.user_id)
         async with turn_lock(record.user_id):
             try:
-                already_reset = await asyncio.to_thread(
-                    store.reset_already_completed, chat_id, message_id
+                already_reset = await _persist_inbox(
+                    lambda: store.reset_already_completed(chat_id, message_id)
                 )
                 if not already_reset:
-                    if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
+                    if await _persist_inbox(lambda: store.is_message_obsolete(chat_id, message_id)):
                         logger.info(
                             "ignoring obsolete reset user_id=%s message_id=%s",
                             record.user_id,
                             message_id,
                         )
                         return
-                    intent = await asyncio.to_thread(store.get_reset_intent, chat_id, message_id)
+                    intent = await _persist_inbox(
+                        lambda: store.get_reset_intent(chat_id, message_id)
+                    )
                     if intent is None:
                         token = uuid.uuid4().hex
                         retired = str(
@@ -344,12 +346,8 @@ def build_dispatcher(
                             / str(record.user_id)
                             / f"session_tg-{token}"
                         )
-                        await asyncio.to_thread(
-                            store.save_reset_intent,
-                            chat_id,
-                            message_id,
-                            token,
-                            retired,
+                        await _persist_inbox(
+                            lambda: store.save_reset_intent(chat_id, message_id, token, retired)
                         )
                         state = "prepared"
                     else:
@@ -370,20 +368,16 @@ def build_dispatcher(
                                 Path(retired),
                             )
                         except Exception:
-                            await asyncio.to_thread(
-                                store.set_reset_intent_state,
-                                chat_id,
-                                message_id,
-                                "aborted",
+                            await _persist_inbox(
+                                lambda: store.set_reset_intent_state(chat_id, message_id, "aborted")
                             )
                             raise
-                        await asyncio.to_thread(
-                            store.set_reset_intent_state,
-                            chat_id,
-                            message_id,
-                            "completed",
+                        await _persist_inbox(
+                            lambda: store.set_reset_intent_state(chat_id, message_id, "completed")
                         )
-                    await asyncio.to_thread(store.record_reset_completed, chat_id, message_id)
+                    await _persist_inbox(lambda: store.record_reset_completed(chat_id, message_id))
+            except InboxPersistenceError:
+                raise
             except Exception:
                 logger.exception("reset failed user_id=%s", record.user_id)
                 await _reply(message, "Couldn't clear that one — try again?")
@@ -722,6 +716,18 @@ def ensure_open_access_supported(settings: Settings) -> None:
 MAINTENANCE_INTERVAL_SECONDS = 12 * 3600
 
 
+async def _reconcile_prepared_resets(store: UserStore, inbox: PendingInbox) -> None:
+    rows = await asyncio.to_thread(inbox.pending)
+    pairs = {
+        (row.user_id, row.message_id)
+        for row in rows
+        if row.user_id is not None and row.message_id is not None
+    }
+    orphans = await asyncio.to_thread(store.reconcile_prepared_resets, pairs)
+    if orphans:
+        logger.warning("aborted orphaned prepared reset intents: %s", orphans)
+
+
 async def _maintenance_loop(
     settings: Settings,
     runtime: AgentRuntime,
@@ -757,6 +763,10 @@ async def _maintenance_loop(
                 )
         except Exception:
             logger.exception("periodic inbox pruning failed")
+        try:
+            await _reconcile_prepared_resets(store, inbox)
+        except Exception:
+            logger.exception("prepared reset reconciliation failed")
 
 
 async def run(settings: Settings) -> None:
@@ -794,6 +804,7 @@ async def run(settings: Settings) -> None:
     store = UserStore(settings.db_path)
     inbox = PendingInbox(settings.db_path)
     await asyncio.to_thread(inbox.prune_old, settings.inbox_retention_hours)
+    await _reconcile_prepared_resets(store, inbox)
     pruned = await asyncio.to_thread(store.prune_data, settings.data_retention_days)
     if pruned["usage_rows"] or pruned["users"]:
         logger.info(

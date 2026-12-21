@@ -134,10 +134,12 @@ class UserStore:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
-        """Upgrade the older reset_intents schema (session_files) in place."""
+        """Upgrade older reset_intents schemas in place."""
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(reset_intents)")}
-        if not columns or "token" in columns:
+        expected = {"chat_id", "message_id", "token", "retired_path", "state", "created_at"}
+        if not columns or expected <= columns:
             return
+        intermediate = {"token", "retired_path", "created_at"} <= columns
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("ALTER TABLE reset_intents RENAME TO reset_intents_legacy")
@@ -154,18 +156,35 @@ class UserStore:
                 )
                 """
             )
-            # Legacy path-list intents cannot identify a session generation;
-            # mark them aborted so replay never clears the current session.
-            conn.execute(
-                """
-                INSERT INTO reset_intents
-                    (chat_id, message_id, token, retired_path, state, created_at)
-                SELECT chat_id, message_id,
-                       'legacy-' || chat_id || '-' || message_id,
-                       '', 'aborted', created_at
-                FROM reset_intents_legacy
-                """
-            )
+            if intermediate:
+                # 1771838 added token/retired_path but had no state column.
+                # Preserve completed resets; treat unfinished intents as aborted
+                # so a replay cannot clear the current session.
+                conn.execute(
+                    """
+                    INSERT INTO reset_intents
+                        (chat_id, message_id, token, retired_path, state, created_at)
+                    SELECT i.chat_id, i.message_id, i.token, i.retired_path,
+                           CASE WHEN c.chat_id IS NOT NULL THEN 'completed' ELSE 'aborted' END,
+                           i.created_at
+                    FROM reset_intents_legacy i
+                    LEFT JOIN reset_commands c
+                      ON c.chat_id = i.chat_id AND c.message_id = i.message_id
+                    """
+                )
+            else:
+                # cdb2982 stored only a path list, which cannot identify a
+                # session generation; mark these intents aborted.
+                conn.execute(
+                    """
+                    INSERT INTO reset_intents
+                        (chat_id, message_id, token, retired_path, state, created_at)
+                    SELECT chat_id, message_id,
+                           'legacy-' || chat_id || '-' || message_id,
+                           '', 'aborted', created_at
+                    FROM reset_intents_legacy
+                    """
+                )
             conn.execute("DROP TABLE reset_intents_legacy")
             conn.commit()
         except Exception:
@@ -533,6 +552,27 @@ class UserStore:
                 (chat_id,),
             ).fetchone()
         return row is not None
+
+    def reconcile_prepared_resets(
+        self, pending_pairs: set[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """Abort prepared intents whose inbox rows disappeared, unblocking turns."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT chat_id, message_id FROM reset_intents WHERE state = 'prepared'"
+            ).fetchall()
+            orphans = [
+                (int(row["chat_id"]), int(row["message_id"]))
+                for row in rows
+                if (int(row["chat_id"]), int(row["message_id"])) not in pending_pairs
+            ]
+            for chat_id, message_id in orphans:
+                conn.execute(
+                    "UPDATE reset_intents SET state = 'aborted' "
+                    "WHERE chat_id = ? AND message_id = ?",
+                    (chat_id, message_id),
+                )
+        return orphans
 
     def clear_reset_state(self, chat_id: int, *, before_message_id: int | None = None) -> None:
         with self._connect() as conn:

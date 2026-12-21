@@ -1193,3 +1193,112 @@ async def test_upgrade_from_legacy_reset_intents_does_not_clear_current_session(
     await dispatcher.feed_update(bot, _update(31, 5, "/reset", message_id=301))
     assert not current.exists()
     assert RESET_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_upgrade_from_intermediate_reset_intents_schema(tmp_path: Path) -> None:
+    import sqlite3
+
+    from surf_pal_bot.agent import AgentRuntime
+
+    settings = _settings(tmp_path)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(settings.db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE reset_intents (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                token TEXT NOT NULL,
+                retired_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+        conn.execute("INSERT INTO reset_intents VALUES (5, 10, 'tok10', '', '2026-12-21')")
+        conn.execute("INSERT INTO reset_intents VALUES (5, 11, 'tok11', '', '2026-12-21')")
+        conn.execute(
+            "CREATE TABLE reset_commands ("
+            "chat_id INTEGER, message_id INTEGER, completed_at TEXT, "
+            "PRIMARY KEY (chat_id, message_id))"
+        )
+        conn.execute("INSERT INTO reset_commands VALUES (5, 10, '2026-12-21')")
+
+    store = UserStore(settings.db_path)
+    completed = store.get_reset_intent(5, 10)
+    unfinished = store.get_reset_intent(5, 11)
+    assert completed is not None and completed[2] == "completed"
+    assert unfinished is not None and unfinished[2] == "aborted"
+    assert store.has_prepared_reset(5) is False
+
+    # Ordinary turns and fresh resets work after the migration.
+    session_dir = settings.sessions_dir / "session_tg-5"
+    session_dir.mkdir(parents=True)
+    current = session_dir / "session.json"
+    current.write_text("{}", encoding="utf-8")
+    runtime = AgentRuntime(settings)
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    await dispatcher.feed_update(bot, _update(12, 5, "/reset", message_id=12))
+    assert not current.exists()
+    assert RESET_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_failed_reset_state_write_keeps_reset_retryable_and_blocks_turns(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    from surf_pal_bot.inbox import InboxPersistenceError
+    from surf_pal_bot.webhook import DeliveryDeferred
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    original = store.set_reset_intent_state
+    calls = 0
+
+    def flaky_state(chat_id: int, message_id: int, state: str) -> None:
+        nonlocal calls
+        if state == "completed" and calls == 0:
+            calls += 1
+            raise sqlite3.OperationalError("disk full")
+        original(chat_id, message_id, state)
+
+    monkeypatch.setattr(store, "set_reset_intent_state", flaky_state)
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    reset_update = _update(30, 5, "/reset", message_id=300)
+    text_update = _update(31, 5, "hello", message_id=301)
+
+    with pytest.raises(InboxPersistenceError):
+        await dispatcher.feed_update(bot, reset_update)
+    intent = store.get_reset_intent(5, 300)
+    assert intent is not None and intent[2] == "prepared"
+    with pytest.raises(DeliveryDeferred):
+        await dispatcher.feed_update(bot, text_update)
+
+    await dispatcher.feed_update(bot, reset_update)
+    intent = store.get_reset_intent(5, 300)
+    assert intent is not None and intent[2] == "completed"
+    await dispatcher.feed_update(bot, text_update)
+    assert runtime.answers == [(5, "hello")]
+
+
+@pytest.mark.asyncio
+async def test_orphaned_prepared_reset_is_reconciled(tmp_path: Path) -> None:
+    from surf_pal_bot.bot import _reconcile_prepared_resets
+    from surf_pal_bot.inbox import PendingInbox
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.save_reset_intent(5, 300, "tok", str(settings.data_dir / "reset-trash" / "5" / "old"))
+    inbox = PendingInbox(settings.db_path)
+
+    await _reconcile_prepared_resets(store, inbox)
+
+    intent = store.get_reset_intent(5, 300)
+    assert intent is not None and intent[2] == "aborted"
+    assert store.has_prepared_reset(5) is False
