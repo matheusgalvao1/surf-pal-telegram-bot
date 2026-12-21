@@ -328,18 +328,21 @@ def build_dispatcher(
                     store.reset_already_completed, chat_id, message_id
                 )
                 if not already_reset:
+                    if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
+                        logger.info(
+                            "ignoring obsolete reset user_id=%s message_id=%s",
+                            record.user_id,
+                            message_id,
+                        )
+                        return
                     intent = await asyncio.to_thread(store.get_reset_intent, chat_id, message_id)
                     if intent is None:
                         token = uuid.uuid4().hex
                         retired = str(
                             settings.data_dir
                             / "reset-trash"
-                            / f"session_tg-{record.user_id}-{token}"
-                        )
-                        await asyncio.to_thread(
-                            runtime.prepare_session_generation,
-                            record.user_id,
-                            token,
+                            / str(record.user_id)
+                            / f"session_tg-{token}"
                         )
                         await asyncio.to_thread(
                             store.save_reset_intent,
@@ -348,14 +351,38 @@ def build_dispatcher(
                             token,
                             retired,
                         )
+                        state = "prepared"
                     else:
-                        token, retired = intent
-                    await asyncio.to_thread(
-                        runtime.retire_session_generation,
-                        record.user_id,
-                        token,
-                        Path(retired),
-                    )
+                        token, retired, state = intent
+                    if state == "aborted":
+                        logger.info(
+                            "reset intent %s aborted earlier; not clearing session",
+                            message_id,
+                        )
+                        await _reply(message, "Couldn't clear that one — try again?")
+                        return
+                    if state == "prepared":
+                        try:
+                            await asyncio.to_thread(
+                                runtime.retire_session_generation,
+                                record.user_id,
+                                token,
+                                Path(retired),
+                            )
+                        except Exception:
+                            await asyncio.to_thread(
+                                store.set_reset_intent_state,
+                                chat_id,
+                                message_id,
+                                "aborted",
+                            )
+                            raise
+                        await asyncio.to_thread(
+                            store.set_reset_intent_state,
+                            chat_id,
+                            message_id,
+                            "completed",
+                        )
                     await asyncio.to_thread(store.record_reset_completed, chat_id, message_id)
             except Exception:
                 logger.exception("reset failed user_id=%s", record.user_id)
@@ -391,6 +418,11 @@ def build_dispatcher(
                             user_id,
                             before_message_id=message_id,
                         )
+                    await asyncio.to_thread(
+                        store.clear_reset_state,
+                        chat_id,
+                        before_message_id=message_id,
+                    )
                     await asyncio.to_thread(store.mark_delete_cutoff, chat_id, message_id)
                     await runtime.delete_user_data(user_id)
                     await asyncio.to_thread(store.mark_deleted, user_id)
@@ -476,6 +508,8 @@ def build_dispatcher(
     ) -> None:
         chat_id = int(message.chat.id)
         message_id = int(message.message_id)
+        if await asyncio.to_thread(store.has_prepared_reset, chat_id):
+            raise DeliveryDeferred("reset pending")
         if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
             logger.info(
                 "dropping obsolete message user_id=%s message_id=%s",

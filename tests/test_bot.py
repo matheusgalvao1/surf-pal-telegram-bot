@@ -10,6 +10,7 @@ from aiogram.types import Update
 
 from surf_pal_bot.bot import (
     DELETE_MESSAGE,
+    RESET_MESSAGE,
     WELCOME,
     PrivateChatMiddleware,
     admit_user,
@@ -1070,3 +1071,125 @@ async def test_reset_retry_clears_only_original_session_generation(tmp_path: Pat
     assert newer_file.exists()
     assert newer_file.read_text(encoding="utf-8") == '{"new": true}'
     assert "Couldn't clear" not in bot.texts[-1]
+
+
+@pytest.mark.asyncio
+async def test_failed_retirement_does_not_let_reset_replay_erase_new_history(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from surf_pal_bot.agent import AgentRuntime
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = AgentRuntime(settings)
+    session_dir = settings.sessions_dir / "session_tg-5"
+    session_dir.mkdir(parents=True)
+    old_file = session_dir / "session.json"
+    old_file.write_text('{"old": true}', encoding="utf-8")
+
+    def failing_retire(user_id: int, token: str, retired_path: Path) -> None:
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(runtime, "retire_session_generation", failing_retire)
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    update = _update(30, 5, "/reset", message_id=300)
+
+    await dispatcher.feed_update(bot, update)
+    assert "Couldn't clear" in bot.texts[-1]
+    assert old_file.exists()
+
+    newer_file = session_dir / "message_0.json"
+    newer_file.write_text('{"new": true}', encoding="utf-8")
+    await dispatcher.feed_update(bot, update)
+
+    assert newer_file.exists()
+    assert newer_file.read_text(encoding="utf-8") == '{"new": true}'
+
+
+@pytest.mark.asyncio
+async def test_prepared_reset_defers_new_turns(tmp_path: Path) -> None:
+    from surf_pal_bot.webhook import DeliveryDeferred
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.save_reset_intent(5, 300, "tok", str(settings.data_dir / "reset-trash" / "5" / "old"))
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    with pytest.raises(DeliveryDeferred):
+        await dispatcher.feed_update(bot, _update(31, 5, "hello", message_id=301))
+    assert runtime.answers == []
+
+
+@pytest.mark.asyncio
+async def test_delete_and_startup_remove_retired_reset_trash(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import AgentRuntime
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = AgentRuntime(settings)
+    trash = settings.data_dir / "reset-trash" / "5" / "session_tg-old"
+    trash.mkdir(parents=True)
+    (trash / "session.json").write_text("{}", encoding="utf-8")
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(40, 5, "/delete", message_id=400))
+    assert not (settings.data_dir / "reset-trash" / "5").exists()
+    assert DELETE_MESSAGE in bot.texts
+
+    orphan = settings.data_dir / "reset-trash" / "6" / "session_tg-old"
+    orphan.mkdir(parents=True)
+    (orphan / "session.json").write_text("{}", encoding="utf-8")
+    runtime.reconcile_reset_trash()
+    assert not (settings.data_dir / "reset-trash" / "6").exists()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_from_legacy_reset_intents_does_not_clear_current_session(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from surf_pal_bot.agent import AgentRuntime
+
+    settings = _settings(tmp_path)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(settings.db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE reset_intents (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                session_files TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO reset_intents VALUES (5, 300, '[\"session.json\"]', '2026-12-21')"
+        )
+    store = UserStore(settings.db_path)
+    intent = store.get_reset_intent(5, 300)
+    assert intent is not None and intent[2] == "aborted"
+
+    session_dir = settings.sessions_dir / "session_tg-5"
+    session_dir.mkdir(parents=True)
+    current = session_dir / "session.json"
+    current.write_text('{"current": true}', encoding="utf-8")
+    runtime = AgentRuntime(settings)
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    update = _update(30, 5, "/reset", message_id=300)
+
+    await dispatcher.feed_update(bot, update)
+    assert current.exists()
+    assert "Couldn't clear" in bot.texts[-1]
+
+    # A fresh reset command still works after the schema migration.
+    await dispatcher.feed_update(bot, _update(31, 5, "/reset", message_id=301))
+    assert not current.exists()
+    assert RESET_MESSAGE in bot.texts

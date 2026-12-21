@@ -100,6 +100,17 @@ class AgentRuntime:
 
     # -- lifecycle -----------------------------------------------------
 
+    def reconcile_reset_trash(self) -> None:
+        """Remove detached conversation generations left by interrupted resets."""
+        trash_root = self.settings.data_dir / "reset-trash"
+        if not trash_root.is_dir():
+            return
+        for entry in list(trash_root.iterdir()):
+            try:
+                self._remove_path(entry)
+            except OSError:
+                logger.exception("could not remove orphaned reset trash %s", entry)
+
     def start(self) -> None:
         """Spawn the MCP server and cache its tools. Blocking; call in a thread."""
         self.settings.snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +123,7 @@ class AgentRuntime:
         if not self.settings.spots_file.exists():
             self.settings.spots_file.write_text('{"spots": {}}\n', encoding="utf-8")
         prune_sessions(self.settings.sessions_dir, self.settings.session_max_age_days)
+        self.reconcile_reset_trash()
 
         command, args = resolve_mcp_command(self.settings)
         logger.info(
@@ -336,34 +348,26 @@ class AgentRuntime:
         if authorized == {uid}:
             # Standalone single-owner artifact still stores spots in the legacy file.
             self._remove_path(self.settings.spots_file)
+        self._remove_path(self.settings.data_dir / "reset-trash" / str(uid))
 
     def reset(self, user_id: int) -> None:
         """Synchronous compatibility wrapper for clearing one conversation."""
         self._clear_session(user_id)
 
-    RESET_MARKER_NAME = ".surf_pal_reset_generation"
-
-    def prepare_session_generation(self, user_id: int, token: str) -> None:
-        """Tag the active session directory as belonging to this reset operation."""
-        session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
-        if not session_dir.is_dir():
-            return
-        (session_dir / self.RESET_MARKER_NAME).write_text(token, encoding="utf-8")
-
     def retire_session_generation(self, user_id: int, token: str, retired_path: Path) -> None:
-        """Retire only the generation tagged with token, never a newer session."""
+        """Detach the active session directory and remove that retired generation.
+
+        New turns are deferred by the caller while the reset intent is prepared,
+        so the active directory is the original generation. Once moved under
+        reset-trash it is deleted; a later conversation starts in a fresh path.
+        """
+        del token
         session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
-        marker = session_dir / self.RESET_MARKER_NAME
-        if session_dir.is_dir():
-            matches = False
-            if marker.is_file():
-                with contextlib.suppress(OSError):
-                    matches = marker.read_text(encoding="utf-8").strip() == token
-            if matches:
-                retired_path.parent.mkdir(parents=True, exist_ok=True)
-                if retired_path.exists() or retired_path.is_symlink():
-                    self._remove_path(retired_path)
-                os.replace(session_dir, retired_path)
+        if retired_path.exists() or retired_path.is_symlink():
+            self._remove_path(retired_path)
+        elif session_dir.is_dir():
+            retired_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(session_dir, retired_path)
         if retired_path.exists() or retired_path.is_symlink():
             self._remove_path(retired_path)
 

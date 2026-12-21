@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS reset_intents (
     message_id INTEGER NOT NULL,
     token TEXT NOT NULL,
     retired_path TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'prepared',
     created_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
@@ -122,6 +123,7 @@ class UserStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            self._migrate_schema(conn)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5.0)
@@ -129,6 +131,46 @@ class UserStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Upgrade the older reset_intents schema (session_files) in place."""
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(reset_intents)")}
+        if not columns or "token" in columns:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("ALTER TABLE reset_intents RENAME TO reset_intents_legacy")
+            conn.execute(
+                """
+                CREATE TABLE reset_intents (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    token TEXT NOT NULL,
+                    retired_path TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'prepared',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                )
+                """
+            )
+            # Legacy path-list intents cannot identify a session generation;
+            # mark them aborted so replay never clears the current session.
+            conn.execute(
+                """
+                INSERT INTO reset_intents
+                    (chat_id, message_id, token, retired_path, state, created_at)
+                SELECT chat_id, message_id,
+                       'legacy-' || chat_id || '-' || message_id,
+                       '', 'aborted', created_at
+                FROM reset_intents_legacy
+                """
+            )
+            conn.execute("DROP TABLE reset_intents_legacy")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _record(row: sqlite3.Row | None) -> UserRecord | None:
@@ -447,29 +489,65 @@ class UserStore:
                 (chat_id, message_id, _now()),
             )
 
-    def get_reset_intent(self, chat_id: int, message_id: int) -> tuple[str, str] | None:
+    def get_reset_intent(self, chat_id: int, message_id: int) -> tuple[str, str, str] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT token, retired_path FROM reset_intents "
+                "SELECT token, retired_path, state FROM reset_intents "
                 "WHERE chat_id = ? AND message_id = ?",
                 (chat_id, message_id),
             ).fetchone()
         if row is None:
             return None
-        return str(row["token"]), str(row["retired_path"])
+        return str(row["token"]), str(row["retired_path"]), str(row["state"])
 
     def save_reset_intent(
-        self, chat_id: int, message_id: int, token: str, retired_path: str
+        self,
+        chat_id: int,
+        message_id: int,
+        token: str,
+        retired_path: str,
+        *,
+        state: str = "prepared",
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO reset_intents
-                    (chat_id, message_id, token, retired_path, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (chat_id, message_id, token, retired_path, state, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (chat_id, message_id, token, retired_path, _now()),
+                (chat_id, message_id, token, retired_path, state, _now()),
             )
+
+    def set_reset_intent_state(self, chat_id: int, message_id: int, state: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE reset_intents SET state = ? WHERE chat_id = ? AND message_id = ?",
+                (state, chat_id, message_id),
+            )
+
+    def has_prepared_reset(self, chat_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM reset_intents WHERE chat_id = ? AND state = 'prepared'",
+                (chat_id,),
+            ).fetchone()
+        return row is not None
+
+    def clear_reset_state(self, chat_id: int, *, before_message_id: int | None = None) -> None:
+        with self._connect() as conn:
+            if before_message_id is None:
+                conn.execute("DELETE FROM reset_intents WHERE chat_id = ?", (chat_id,))
+                conn.execute("DELETE FROM reset_commands WHERE chat_id = ?", (chat_id,))
+            else:
+                conn.execute(
+                    "DELETE FROM reset_intents WHERE chat_id = ? AND message_id < ?",
+                    (chat_id, before_message_id),
+                )
+                conn.execute(
+                    "DELETE FROM reset_commands WHERE chat_id = ? AND message_id < ?",
+                    (chat_id, before_message_id),
+                )
 
     def reset_already_completed(self, chat_id: int, message_id: int) -> bool:
         with self._connect() as conn:
