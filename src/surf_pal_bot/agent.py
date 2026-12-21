@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from mcp import StdioServerParameters, stdio_client
@@ -22,7 +23,7 @@ from .config import Settings
 from .prompt import load_system_prompt
 from .retention import prune_sessions
 from .skill import build_reference_tool
-from .users import UserStore
+from .users import LimitDecision, UserStore
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,20 @@ class BusyError(RuntimeError):
     def __init__(self, reason: str = "queue") -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class TurnRejected(RuntimeError):
+    """A pre-turn check (block/quota) rejected a turn that had a slot."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class QuotaExceeded(TurnRejected):
+    def __init__(self, decision: LimitDecision) -> None:
+        super().__init__("quota")
+        self.decision = decision
 
 
 def resolve_mcp_command(settings: Settings) -> tuple[str, list[str]]:
@@ -155,6 +170,8 @@ class AgentRuntime:
         if self._semaphore.locked():
             if self._queued >= self.settings.max_queued_turns:
                 raise BusyError("queue")
+            if self.settings.queue_timeout_seconds <= 0:
+                raise BusyError("queue")
             self._queued += 1
             try:
                 try:
@@ -169,40 +186,70 @@ class AgentRuntime:
         else:
             await self._semaphore.acquire()
 
-    async def _record_usage(self, user_id: int, result: object) -> None:
-        if self._user_store is None:
-            return
-        metrics = getattr(result, "metrics", None)
+    @staticmethod
+    def _usage_from_metrics(metrics: object) -> tuple[int, int, int]:
         usage = getattr(metrics, "accumulated_usage", None) or {}
         tool_metrics = getattr(metrics, "tool_metrics", None) or {}
+        tool_calls = sum(
+            int(getattr(entry, "call_count", 0) or 0)
+            for entry in (tool_metrics.values() if isinstance(tool_metrics, dict) else [])
+        )
+        return (
+            int(usage.get("inputTokens", 0) or 0),
+            int(usage.get("outputTokens", 0) or 0),
+            tool_calls,
+        )
+
+    async def _record_metrics(self, user_id: int, metrics: object) -> None:
+        if self._user_store is None:
+            return
+        input_tokens, output_tokens, tool_calls = self._usage_from_metrics(metrics)
+        if input_tokens == 0 and output_tokens == 0 and tool_calls == 0:
+            return
         try:
             await asyncio.to_thread(
                 self._user_store.record_usage,
                 user_id,
-                input_tokens=int(usage.get("inputTokens", 0) or 0),
-                output_tokens=int(usage.get("outputTokens", 0) or 0),
-                tool_calls=len(tool_metrics),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                tool_calls=tool_calls,
             )
         except Exception:
             logger.exception("usage accounting failed user_id=%s", user_id)
 
-    async def answer(self, user_id: int, text: str) -> str:
+    async def _record_usage(self, user_id: int, result: object) -> None:
+        await self._record_metrics(user_id, getattr(result, "metrics", None))
+
+    async def answer(
+        self,
+        user_id: int,
+        text: str,
+        *,
+        prepare: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         lock = self._locks.setdefault(user_id, asyncio.Lock())
         inflight = self._inflight_users.get(user_id, 0)
         if inflight >= self.settings.max_queued_per_user + 1:
             raise BusyError("user")
         self._inflight_users[user_id] = inflight + 1
         try:
-            try:
-                await asyncio.wait_for(
-                    lock.acquire(),
-                    timeout=self.settings.queue_timeout_seconds,
-                )
-            except TimeoutError:
-                raise BusyError("user") from None
+            if lock.locked():
+                if self.settings.queue_timeout_seconds <= 0:
+                    raise BusyError("user")
+                try:
+                    await asyncio.wait_for(
+                        lock.acquire(),
+                        timeout=self.settings.queue_timeout_seconds,
+                    )
+                except TimeoutError:
+                    raise BusyError("user") from None
+            else:
+                await lock.acquire()
             try:
                 await self._acquire_global()
                 try:
+                    if prepare is not None:
+                        await prepare()
                     return await self._run_turn(user_id, text)
                 finally:
                     self._semaphore.release()
@@ -228,21 +275,43 @@ class AgentRuntime:
                 },
             )
         )
-        done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
-        if task in done:
-            result = task.result()
-            await self._record_usage(user_id, result)
-            return str(result).strip()
+        recorded = False
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self.settings.request_timeout_seconds)
+            if task in done:
+                result = task.result()
+                await self._record_usage(user_id, result)
+                recorded = True
+                return str(result).strip()
 
-        # Ask the run to stop where it is, rather than yanking the coroutine:
-        # Strands executes model and tool calls in threads.
-        cancel.set()
-        done, _ = await asyncio.wait({task}, timeout=5)
-        if task not in done:
-            task.cancel()
+            # Ask the run to stop where it is, rather than yanking the coroutine:
+            # Strands executes model and tool calls in threads.
+            cancel.set()
+            done, _ = await asyncio.wait({task}, timeout=5)
+            if task not in done:
+                task.cancel()
+            if not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    await task
+            raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
+        except asyncio.CancelledError:
+            cancel.set()
+            if not task.done():
+                task.cancel()
             with contextlib.suppress(BaseException):
                 await task
-        raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
+            raise
+        finally:
+            if not task.done():
+                cancel.set()
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if not recorded:
+                await self._record_metrics(user_id, getattr(agent, "event_loop_metrics", None))
+            if task.done() and not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
 
     @staticmethod
     def _remove_path(path: Path) -> None:
@@ -285,3 +354,34 @@ class AgentRuntime:
         lock = self._locks.setdefault(user_id, asyncio.Lock())
         async with lock:
             await asyncio.to_thread(self._clear_user_data, user_id)
+
+    async def prune_sessions(self) -> list[str]:
+        """Prune idle sessions without racing a user who just resumed one."""
+        sessions_dir = self.settings.sessions_dir
+        max_age = self.settings.session_max_age_days
+        if max_age <= 0 or not sessions_dir.is_dir():
+            return []
+        candidates = sorted(
+            path.name
+            for path in sessions_dir.glob("session_tg-*")
+            if path.is_dir() and not path.is_symlink()
+        )
+        removed: list[str] = []
+        for name in candidates:
+            try:
+                user_id = int(name.removeprefix("session_tg-"))
+            except ValueError:
+                user_id = None
+            if user_id is not None:
+                lock = self._locks.setdefault(user_id, asyncio.Lock())
+                if lock.locked() or self._inflight_users.get(user_id, 0):
+                    continue
+                async with lock:
+                    removed.extend(
+                        await asyncio.to_thread(prune_sessions, sessions_dir, max_age, only={name})
+                    )
+            else:
+                removed.extend(
+                    await asyncio.to_thread(prune_sessions, sessions_dir, max_age, only={name})
+                )
+        return removed

@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     max_output_tokens: int = 8000
     #: Wall-clock ceiling for one reply, so a stuck tool call cannot hang a chat.
     request_timeout_seconds: float = 120.0
+    #: Updates accepted but not yet fully processed before /tg returns 503 so
+    #: Telegram retries instead of piling unlimited tasks into memory.
+    max_pending_updates: int = Field(default=50, ge=1)
+    #: Updates accepted but not yet fully processed before /tg returns 503 so
+    #: Telegram retries instead of piling unlimited tasks into memory.
+    max_pending_updates: int = Field(default=50, ge=1)
     #: Messages of history sent to the model. Four messages per surf exchange,
     #: so 40 is about 10 exchanges. Every reply pays for the whole window; 100
     #: is ~35k tokens per reply, which is costly for open use.
@@ -86,6 +92,9 @@ class Settings(BaseSettings):
     surf_pal_units: str = "metric"
     #: Optional contact appended to the OSM User-Agent, as their policy asks.
     surf_pal_contact_email: str | None = None
+    #: Pending upstream Open-Meteo calls allowed per UTC day (0 disables).
+    #: Leaves headroom below the free tier's 10,000 calls/day.
+    surf_pal_daily_call_budget: int = Field(default=9000, ge=0)
     #: Override the MCP server binary. Auto-detected from the venv when unset.
     surf_pal_mcp_command: str | None = None
 
@@ -216,6 +225,7 @@ class Settings(BaseSettings):
             "SURF_PAL_UNITS": self.surf_pal_units,
             "SURF_PAL_CACHE_DIR": str(self.snapshot_dir.resolve()),
             "SURF_PAL_SPOTS_FILE": str(self.spots_file.resolve()),
+            "SURF_PAL_DAILY_CALL_BUDGET": str(self.surf_pal_daily_call_budget),
         }
         if self.stormglass_api_key is not None:
             env["STORMGLASS_API_KEY"] = self.stormglass_api_key.get_secret_value()

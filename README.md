@@ -103,8 +103,12 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
   exchanges by default, to keep open-access costs bounded).
 - Open-access safeguards: per-user burst token bucket, per-user and whole-bot
   daily message caps, input-length limit, one active plus bounded queued turn
-  per user, and a bounded global concurrency queue. All are environment-tunable
-  (see `.env.example`); `/stats` for admins shows today's messages and tokens.
+  per user, a bounded global concurrency queue, and a bounded ingress backlog
+  (`MAX_PENDING_UPDATES`, returning 503 so Telegram retries during bursts or
+  shutdown). Open-Meteo calls are additionally reserved against
+  `SURF_PAL_DAILY_CALL_BUDGET` at the provider boundary. All are
+  environment-tunable (see `.env.example`); `/stats` for admins shows today's
+  messages and tokens.
 - One machine only — file-based sessions, SQLite state and a single volume
   don't scale sideways.
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,7 +43,15 @@ class FakeRuntime:
         self.reset_calls: list[int] = []
         self.delete_calls: list[int] = []
 
-    async def answer(self, user_id: int, text: str) -> str:
+    async def answer(
+        self,
+        user_id: int,
+        text: str,
+        *,
+        prepare: Any = None,
+    ) -> str:
+        if prepare is not None:
+            await prepare()
         self.answers.append((user_id, text))
         return "Sweet waves."
 
@@ -403,7 +412,7 @@ async def test_busy_error_becomes_friendly_reply(tmp_path: Path) -> None:
     from surf_pal_bot.agent import BusyError
 
     class BusyRuntime(FakeRuntime):
-        async def answer(self, user_id: int, text: str) -> str:
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
             raise BusyError("queue")
 
     settings = _settings(tmp_path)
@@ -414,6 +423,72 @@ async def test_busy_error_becomes_friendly_reply(tmp_path: Path) -> None:
     await dispatcher.feed_update(bot, _update(1, 5, "hello"))
 
     assert "lineup is packed" in bot.texts[-1]
+    # Queue rejection happened before prepare/charging.
+    assert store.stats()["messages_today"] == 0
+
+
+@pytest.mark.asyncio
+async def test_user_blocked_while_queued_cannot_reach_model_or_spend_quota(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+
+    class BlockingRuntime(FakeRuntime):
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
+            await asyncio.to_thread(store.set_blocked, user_id, True)
+            if prepare is not None:
+                await prepare()
+            return await super().answer(user_id, text)
+
+    dispatcher = build_dispatcher(settings, BlockingRuntime(), store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "hello"))
+
+    assert "isn't available" in bot.texts[-1]
+    assert store.stats()["messages_today"] == 0
+
+
+@pytest.mark.asyncio
+async def test_typing_failure_does_not_break_answer_delivery(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+
+    class TypingFailBot(FakeBot):
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            if type(method).__name__ == "SendChatAction":
+                raise RuntimeError("typing endpoint down")
+            return await super().__call__(method, request_timeout)
+
+    dispatcher = build_dispatcher(settings, FakeRuntime(), store)  # type: ignore[arg-type]
+    bot = TypingFailBot()
+
+    await dispatcher.feed_update(bot, _update(1, 5, "hello"))
+
+    assert "Sweet waves." in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_flood_retry_is_not_shortened_when_it_exceeds_budget(monkeypatch) -> None:
+    from aiogram.exceptions import TelegramRetryAfter
+
+    from surf_pal_bot.bot import TELEGRAM_RETRY_BUDGET_SECONDS, _send_with_retry
+
+    attempts = 0
+
+    async def call() -> Any:
+        nonlocal attempts
+        attempts += 1
+        raise TelegramRetryAfter(
+            SimpleNamespace(),
+            "flood",
+            retry_after=int(TELEGRAM_RETRY_BUDGET_SECONDS) + 10,
+        )
+
+    with pytest.raises(TelegramRetryAfter):
+        await _send_with_retry(call)
+    assert attempts == 1
 
 
 @pytest.mark.asyncio

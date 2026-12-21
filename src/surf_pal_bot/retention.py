@@ -38,9 +38,12 @@ def prune_sessions(
     max_age_days: int,
     *,
     now: float | None = None,
+    only: set[str] | None = None,
 ) -> list[str]:
     """Delete sessions untouched for longer than `max_age_days`.
 
+    ``only`` restricts the pass to named session directories, letting the agent
+    runtime hold the matching per-user lock while rechecking and removing one.
     Returns the removed session directory names, for logging and tests.
     Never raises: a broken session must not stop the bot from booting.
     """
@@ -51,6 +54,8 @@ def prune_sessions(
     removed: list[str] = []
 
     for directory in sorted(sessions_dir.glob(f"{SESSION_PREFIX}*")):
+        if only is not None and directory.name not in only:
+            continue
         if not directory.is_dir() or directory.is_symlink():
             continue
         try:

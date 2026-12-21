@@ -209,3 +209,53 @@ def test_run_wires_a_webhook_only_when_a_secret_is_set(monkeypatch, tmp_path) ->
     monkeypatch.delenv("FLY_APP_NAME")
     with pytest.raises(SystemExit):
         resolve_webhook_url(Settings(**base, webhook_secret="shh"))
+
+
+async def test_ingress_full_returns_503_and_allows_retry_later() -> None:
+    class BlockingDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.updates.append(update)
+            self.started.set()
+            await self.release.wait()
+
+    dispatcher = BlockingDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, max_pending_updates=1)
+    client = await _client(app)
+    try:
+        first = await client.post(WEBHOOK_PATH, json={"update_id": 1}, headers=_headers())
+        assert first.status == 200
+        await asyncio.wait_for(dispatcher.started.wait(), timeout=2)
+
+        rejected = await client.post(WEBHOOK_PATH, json={"update_id": 2}, headers=_headers())
+        assert rejected.status == 503
+        assert rejected.headers["Retry-After"] == "5"
+
+        dispatcher.release.set()
+        await asyncio.sleep(0.05)
+        retried = await client.post(WEBHOOK_PATH, json={"update_id": 2}, headers=_headers())
+        assert retried.status == 200
+        await asyncio.sleep(0.05)
+        assert [u.update_id for u in dispatcher.updates] == [1, 2]
+    finally:
+        await client.close()
+
+
+async def test_shutdown_flag_rejects_new_updates_with_retryable_status() -> None:
+    from surf_pal_bot.webhook import ACCEPTING_KEY
+
+    dispatcher = FakeDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET)
+    app[ACCEPTING_KEY][0] = False
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json={"update_id": 1}, headers=_headers())
+        assert response.status == 503
+        assert response.headers["Retry-After"] == "5"
+        assert dispatcher.updates == []
+    finally:
+        await client.close()

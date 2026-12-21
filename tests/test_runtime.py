@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -175,3 +176,44 @@ async def test_turn_usage_is_recorded_in_store(tmp_path: Path) -> None:
     stats = store.stats()
     assert stats["input_tokens_today"] == 1
     assert stats["output_tokens_today"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_queue_timeout_still_runs_uncontended_turn(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.queue_timeout_seconds = 0.0
+    runtime = AgentRuntime(settings)
+    runtime._model = FakeModel("ok")
+    runtime._tools = []
+
+    assert await runtime.answer(1, "hello") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_prune_sessions_skips_active_user_and_removes_idle(tmp_path: Path) -> None:
+    import os
+    import time
+
+    settings = _settings(tmp_path)
+    runtime = AgentRuntime(settings)
+    root = settings.sessions_dir
+    for user_id in (1, 2):
+        session = root / f"session_tg-{user_id}" / "messages"
+        session.mkdir(parents=True)
+        message = session / "m.json"
+        message.write_text("{}", encoding="utf-8")
+        old = time.time() - 10 * 86_400
+        for path in (message, session, session.parent, session.parent.parent):
+            os.utime(path, (old, old))
+
+    lock = asyncio.Lock()
+    await lock.acquire()
+    runtime._locks[1] = lock
+    try:
+        removed = await runtime.prune_sessions()
+    finally:
+        lock.release()
+
+    assert removed == ["session_tg-2"]
+    assert (root / "session_tg-1").is_dir()
+    assert not (root / "session_tg-2").exists()

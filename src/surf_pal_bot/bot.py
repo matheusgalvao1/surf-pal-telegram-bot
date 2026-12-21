@@ -23,10 +23,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand, Message, TelegramObject
 
-from .agent import AgentRuntime, BusyError
+from .agent import AgentRuntime, BusyError, QuotaExceeded, TurnRejected
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
-from .retention import prune_sessions
 from .users import LimitDecision, UserRecord, UserStore
 from .webhook import WEBHOOK_PATH, run_webhook
 
@@ -39,6 +38,8 @@ BOOT_TIMEOUT_SECONDS = 120.0
 #: Telegram calls retry forever inside aiohttp, so a bad minute on the network
 #: can hold boot hostage. Bound them so we fail loudly and get restarted.
 TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
+#: Total time we will wait out Telegram flood-control responses for one message.
+TELEGRAM_RETRY_BUDGET_SECONDS = 120.0
 
 RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
 DELETE_MESSAGE = (
@@ -122,15 +123,15 @@ async def admit_user(
 
     if not settings.allows(user.id):
         logger.warning("rejected user_id=%s username=%s", user.id, user.username)
-        await message.answer(
-            f"This bot is private. Your Telegram user id is <code>{user.id}</code>."
+        await _reply(
+            message, f"This bot is private. Your Telegram user id is <code>{user.id}</code>."
         )
         return None
 
     record = await asyncio.to_thread(store.ensure_user, user.id)
     if record.blocked and not settings.is_admin(user.id):
         logger.warning("blocked user_id=%s", user.id)
-        await message.answer("This bot isn't available for your account.")
+        await _reply(message, "This bot isn't available for your account.")
         return None
     return record
 
@@ -157,6 +158,7 @@ def parse_user_id_arg(text: str | None) -> int | None:
 
 
 async def _keep_typing(bot: Bot, chat_id: int) -> None:
+    """Best-effort typing indicator; never let it fail a turn."""
     with contextlib.suppress(asyncio.CancelledError):
         while True:
             try:
@@ -164,23 +166,35 @@ async def _keep_typing(bot: Bot, chat_id: int) -> None:
             except TelegramBadRequest:
                 pass
             except TelegramRetryAfter as exc:
-                await asyncio.sleep(min(max(int(exc.retry_after), 1), 60))
+                await asyncio.sleep(max(1, int(exc.retry_after)))
                 continue
+            except Exception as exc:
+                logger.warning("typing indicator failed chat_id=%s: %s", chat_id, exc)
+                return
             await asyncio.sleep(4)
 
 
 async def _send_with_retry(call: Callable[[], Awaitable[Any]]) -> Any:
-    """Retry Telegram flood-control responses a couple of times with backoff."""
+    """Wait out Telegram flood-control responses if they fit the send budget."""
+    started = time.monotonic()
     for attempt in range(3):
         try:
             return await call()
         except TelegramRetryAfter as exc:
             if attempt == 2:
                 raise
-            delay = min(max(int(exc.retry_after), 1), 60)
+            delay = max(0, int(exc.retry_after))
+            elapsed = time.monotonic() - started
+            if elapsed + delay > TELEGRAM_RETRY_BUDGET_SECONDS:
+                raise
             logger.warning("telegram flood control retry_after=%ss attempt=%d", delay, attempt + 1)
-            await asyncio.sleep(delay)
+            if delay:
+                await asyncio.sleep(delay)
     raise AssertionError("unreachable")
+
+
+async def _reply(message: Message, text: str, **kwargs: Any) -> Any:
+    return await _send_with_retry(lambda: message.answer(text, **kwargs))
 
 
 async def _send_answer(message: Message, answer: str) -> None:
@@ -221,20 +235,20 @@ def build_dispatcher(
     async def start(message: Message) -> None:
         if await admit_user(message, settings, store) is None:
             return
-        await message.answer(WELCOME)
+        await _reply(message, WELCOME)
 
     @router.message(Command("help"))
     async def help_command(message: Message) -> None:
         if await admit_user(message, settings, store) is None:
             return
-        await message.answer(WELCOME)
+        await _reply(message, WELCOME)
 
     @router.message(Command("whoami"))
     async def whoami(message: Message) -> None:
         if await admit_user(message, settings, store) is None:
             return
         assert message.from_user is not None
-        await message.answer(f"Your Telegram user id is <code>{message.from_user.id}</code>.")
+        await _reply(message, f"Your Telegram user id is <code>{message.from_user.id}</code>.")
 
     @router.message(Command("reset"))
     async def reset(message: Message) -> None:
@@ -246,9 +260,9 @@ def build_dispatcher(
             await runtime.reset_user(record.user_id)
         except Exception:
             logger.exception("reset failed user_id=%s", record.user_id)
-            await message.answer("Couldn't clear that one — try again?")
+            await _reply(message, "Couldn't clear that one — try again?")
             return
-        await message.answer(RESET_MESSAGE)
+        await _reply(message, RESET_MESSAGE)
 
     @router.message(Command("delete"))
     async def delete(message: Message) -> None:
@@ -261,21 +275,21 @@ def build_dispatcher(
             await asyncio.to_thread(store.mark_deleted, user_id)
         except Exception:
             logger.exception("delete failed user_id=%s", user_id)
-            await message.answer("Couldn't delete that data — try again?")
+            await _reply(message, "Couldn't delete that data — try again?")
             return
-        await message.answer(DELETE_MESSAGE)
+        await _reply(message, DELETE_MESSAGE)
 
     @router.message(Command("privacy"))
     async def privacy(message: Message) -> None:
         if private_sender_id(message) is None:
             return
-        await message.answer(privacy_message(settings))
+        await _reply(message, privacy_message(settings))
 
     @router.message(Command("about"))
     async def about(message: Message) -> None:
         if await admit_user(message, settings, store) is None:
             return
-        await message.answer(ABOUT_MESSAGE)
+        await _reply(message, ABOUT_MESSAGE)
 
     @router.message(Command("stats"))
     async def stats(message: Message) -> None:
@@ -283,10 +297,11 @@ def build_dispatcher(
         if record is None:
             return
         if not settings.is_admin(record.user_id):
-            await message.answer("Admin only.")
+            await _reply(message, "Admin only.")
             return
         values = await asyncio.to_thread(store.stats)
-        await message.answer(
+        await _reply(
+            message,
             "<b>Stats</b>\n"
             f"Users: {values['users_total']} total, {values['users_active_today']} active today, "
             f"{values['users_blocked']} blocked\n"
@@ -294,7 +309,7 @@ def build_dispatcher(
             f"{settings.global_daily_messages or '∞'} cap, "
             f"{values['messages_total']} total\n"
             f"Tokens today: {values['input_tokens_today']} in / "
-            f"{values['output_tokens_today']} out"
+            f"{values['output_tokens_today']} out",
         )
 
     async def set_blocked(message: Message, *, blocked: bool) -> None:
@@ -302,14 +317,14 @@ def build_dispatcher(
         if record is None:
             return
         if not settings.is_admin(record.user_id):
-            await message.answer("Admin only.")
+            await _reply(message, "Admin only.")
             return
         target = parse_user_id_arg(message.text)
         if target is None:
-            await message.answer("Usage: /block &lt;telegram_user_id&gt;")
+            await _reply(message, "Usage: /block &lt;telegram_user_id&gt;")
             return
         if blocked and (settings.is_admin(target) or target == record.user_id):
-            await message.answer("Can't block an admin.")
+            await _reply(message, "Can't block an admin.")
             return
         await asyncio.to_thread(store.set_blocked, target, blocked)
         logger.info(
@@ -319,7 +334,7 @@ def build_dispatcher(
             target,
         )
         state = "blocked" if blocked else "unblocked"
-        await message.answer(f"User <code>{target}</code> is now {state}.")
+        await _reply(message, f"User <code>{target}</code> is now {state}.")
 
     @router.message(Command("block"))
     async def block(message: Message) -> None:
@@ -336,31 +351,47 @@ def build_dispatcher(
             return
         text = message.text or ""
         if settings.max_input_chars and len(text) > settings.max_input_chars:
-            await message.answer(
-                f"That message is a bit long — keep it under {settings.max_input_chars} characters."
+            await _reply(
+                message,
+                "That message is a bit long — keep it under "
+                f"{settings.max_input_chars} characters.",
             )
             return
-        decision = await asyncio.to_thread(
-            store.consume_message,
-            record.user_id,
-            daily_cap=settings.user_daily_messages,
-            global_cap=settings.global_daily_messages,
-            burst_capacity=settings.user_burst_messages,
-            burst_window_seconds=settings.user_burst_window_seconds,
-        )
-        if not decision.allowed:
-            logger.info(
-                "quota_rejected user_id=%s reason=%s retry_after=%s",
+
+        async def prepare_turn() -> None:
+            # Re-check the block and charge quota only once a turn slot exists.
+            current = await asyncio.to_thread(store.get_user, record.user_id)
+            if current is not None and current.blocked and not settings.is_admin(record.user_id):
+                raise TurnRejected("blocked")
+            decision = await asyncio.to_thread(
+                store.consume_message,
                 record.user_id,
-                decision.reason,
-                decision.retry_after_seconds,
+                daily_cap=settings.user_daily_messages,
+                global_cap=settings.global_daily_messages,
+                burst_capacity=settings.user_burst_messages,
+                burst_window_seconds=settings.user_burst_window_seconds,
             )
-            await message.answer(limit_message(decision, settings))
-            return
+            if not decision.allowed:
+                raise QuotaExceeded(decision)
+
         logger.info("message user_id=%s chars=%d", record.user_id, len(text))
         typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
         try:
-            answer = await runtime.answer(record.user_id, text)
+            answer = await runtime.answer(record.user_id, text, prepare=prepare_turn)
+        except QuotaExceeded as exc:
+            logger.info(
+                "quota_rejected user_id=%s reason=%s retry_after=%s",
+                record.user_id,
+                exc.decision.reason,
+                exc.decision.retry_after_seconds,
+            )
+            answer = limit_message(exc.decision, settings)
+        except TurnRejected as exc:
+            logger.info("turn rejected user_id=%s reason=%s", record.user_id, exc.reason)
+            if exc.reason == "blocked":
+                answer = "This bot isn't available for your account."
+            else:
+                answer = "Couldn't start that turn right now — try again shortly."
         except BusyError as exc:
             logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
             if exc.reason == "user":
@@ -377,7 +408,7 @@ def build_dispatcher(
             answer = "Something broke on my side. Try again in a moment."
         finally:
             typing.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await typing
 
         if not answer:
@@ -389,7 +420,7 @@ def build_dispatcher(
         logger.info("unhandled update chat_id=%s type=%s", message.chat.id, message.content_type)
         if await admit_user(message, settings, store) is None:
             return
-        await message.answer("Send me a text question about a surf break.")
+        await _reply(message, "Send me a text question about a surf break.")
 
     dispatcher.include_router(router)
     return dispatcher
@@ -441,18 +472,30 @@ def ensure_open_access_supported(settings: Settings) -> None:
 MAINTENANCE_INTERVAL_SECONDS = 12 * 3600
 
 
-async def _maintenance_loop(settings: Settings) -> None:
-    """Prune idle sessions while a busy machine stays warm between cold starts."""
+async def _maintenance_loop(
+    settings: Settings,
+    runtime: AgentRuntime,
+    store: UserStore,
+) -> None:
+    """Prune idle sessions/data while a busy machine stays warm."""
     while True:
         await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
         try:
-            await asyncio.to_thread(
-                prune_sessions,
-                settings.sessions_dir,
-                settings.session_max_age_days,
-            )
+            removed = await runtime.prune_sessions()
+            if removed:
+                logger.info("periodic session prune removed=%d", len(removed))
         except Exception:
             logger.exception("periodic session pruning failed")
+        try:
+            pruned = await asyncio.to_thread(store.prune_data, settings.data_retention_days)
+            if pruned["usage_rows"] or pruned["users"]:
+                logger.info(
+                    "periodic data prune usage_rows=%d users=%d",
+                    pruned["usage_rows"],
+                    pruned["users"],
+                )
+        except Exception:
+            logger.exception("periodic data pruning failed")
 
 
 async def run(settings: Settings) -> None:
@@ -497,7 +540,7 @@ async def run(settings: Settings) -> None:
         )
     runtime = AgentRuntime(settings, user_store=store)
     await asyncio.to_thread(runtime.start)
-    maintenance = asyncio.create_task(_maintenance_loop(settings))
+    maintenance = asyncio.create_task(_maintenance_loop(settings, runtime, store))
     logger.info("agent runtime ready")
 
     bot = Bot(
@@ -549,6 +592,7 @@ async def run(settings: Settings) -> None:
                 secret=settings.webhook_secret.get_secret_value(),
                 stop=stop,
                 port=settings.port,
+                max_pending_updates=settings.max_pending_updates,
                 on_listening=register_commands,
                 on_ready=boot_complete,
             )

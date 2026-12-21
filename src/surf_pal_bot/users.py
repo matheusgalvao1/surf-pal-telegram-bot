@@ -202,14 +202,15 @@ class UserStore:
         per-user/global daily caps. The token bucket state is stored in SQLite so
         an autostop cold start does not reset a user's burst allowance.
         """
-        current = now or datetime.now(UTC)
-        day = current.date().isoformat()
-        now_iso = current.isoformat()
         self.ensure_user(user_id)
 
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Sample the clock after taking the write lock so concurrent
+            # transactions cannot store timestamps out of order.
+            current = now or datetime.now(UTC)
+            day = current.date().isoformat()
             if daily_cap > 0:
                 row = conn.execute(
                     "SELECT messages FROM daily_usage WHERE user_id = ? AND day = ?",
@@ -234,12 +235,17 @@ class UserStore:
                     (user_id,),
                 ).fetchone()
                 tokens = float(burst_capacity)
+                stamp = current
                 if row is not None:
                     previous = datetime.fromisoformat(str(row["updated_at"]))
                     elapsed = max(0.0, (current - previous).total_seconds())
                     tokens = min(
                         float(burst_capacity), float(row["tokens"]) + elapsed * refill_rate
                     )
+                    # Never move the bucket clock backward if an older caller
+                    # supplies an earlier timestamp.
+                    if previous > current:
+                        stamp = previous
                 if tokens < 1.0:
                     conn.execute(
                         """
@@ -249,7 +255,7 @@ class UserStore:
                             tokens = excluded.tokens,
                             updated_at = excluded.updated_at
                         """,
-                        (user_id, tokens, now_iso),
+                        (user_id, tokens, stamp.isoformat()),
                     )
                     conn.commit()
                     retry = max(1, math.ceil((1.0 - tokens) / refill_rate))
@@ -263,7 +269,7 @@ class UserStore:
                         tokens = excluded.tokens,
                         updated_at = excluded.updated_at
                     """,
-                    (user_id, tokens, now_iso),
+                    (user_id, tokens, stamp.isoformat()),
                 )
 
             conn.execute(
@@ -316,6 +322,7 @@ class UserStore:
         cutoff_iso = (current - timedelta(days=max_age_days)).isoformat()
         with self._connect() as conn:
             usage = conn.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff_date,)).rowcount
+            conn.execute("DELETE FROM rate_limits WHERE updated_at < ?", (cutoff_iso,))
             users = conn.execute(
                 "DELETE FROM users WHERE updated_at < ? AND blocked_at IS NULL",
                 (cutoff_iso,),
