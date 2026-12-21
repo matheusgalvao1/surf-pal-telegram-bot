@@ -135,3 +135,18 @@ def test_record_usage_adds_tokens_and_tool_calls(tmp_path: Path) -> None:
     stats = store.stats(day="2026-12-21")
     assert stats["input_tokens_today"] == 150
     assert stats["output_tokens_today"] == 30
+
+
+def test_concurrent_consume_respects_global_cap(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = UserStore(tmp_path / "bot.db")
+
+    def consume(user_id: int) -> bool:
+        return store.consume_message(user_id, global_cap=10).allowed
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(consume, range(20)))
+
+    assert sum(results) == 10
+    assert store.stats()["messages_total"] == 10
