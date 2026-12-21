@@ -55,16 +55,32 @@ WELCOME = (
     "breaks. /privacy explains what is stored."
 )
 
-PRIVACY_MESSAGE = (
-    "<b>Privacy</b>\n\n"
-    "Surf Pal stores your Telegram user id, saved surf spots and conversation "
-    "history on its server so it can answer you. Conversations are sent to "
-    "OpenRouter and the configured model provider to generate replies. Forecast "
-    "data comes from Open-Meteo and place lookups from OpenStreetMap/Nominatim.\n\n"
-    "Conversations untouched for 7 days are pruned. /reset clears the current "
-    "conversation; /delete removes your history and saved spots. Minimal usage "
-    "counters are kept briefly for abuse and cost control."
-)
+
+def privacy_message(settings: Settings) -> str:
+    sessions = (
+        f"Conversations untouched for {settings.session_max_age_days} days are pruned."
+        if settings.session_max_age_days > 0
+        else "Conversations are kept until you clear them."
+    )
+    data = (
+        f"Usage counters and inactive user records expire after "
+        f"{settings.data_retention_days} days; blocked accounts are retained for moderation."
+        if settings.data_retention_days > 0
+        else "Usage counters and user records are kept until deleted."
+    )
+    return (
+        "<b>Privacy</b>\n\n"
+        "Surf Pal stores your Telegram user id, saved surf spots and conversation "
+        "history on its server so it can answer you. Conversations are sent to "
+        "OpenRouter and the configured model provider to generate replies. Forecast "
+        "data comes from Open-Meteo and place lookups from OpenStreetMap/Nominatim.\n\n"
+        f"{sessions} {data}\n\n"
+        "/reset clears the current conversation; /delete removes your history and "
+        "saved spots. Shared forecast and place caches contain no personal data. "
+        "Server volume backups may retain data according to the hosting snapshot "
+        "retention."
+    )
+
 
 ABOUT_MESSAGE = (
     "<b>About</b>\n\n"
@@ -111,11 +127,32 @@ async def admit_user(
         return None
 
     record = await asyncio.to_thread(store.ensure_user, user.id)
-    if record.blocked:
+    if record.blocked and not settings.is_admin(user.id):
         logger.warning("blocked user_id=%s", user.id)
         await message.answer("This bot isn't available for your account.")
         return None
     return record
+
+
+def private_sender_id(message: Message) -> int | None:
+    """Authenticated Telegram sender for private-chat-only self-service commands."""
+    user = message.from_user
+    if user is None or getattr(message.chat, "type", None) != "private":
+        return None
+    return user.id
+
+
+def parse_user_id_arg(text: str | None) -> int | None:
+    parts = (text or "").split()
+    if len(parts) != 2:
+        return None
+    raw = parts[1]
+    if not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    if value <= 0 or value > 2**63 - 1:
+        return None
+    return value
 
 
 async def _keep_typing(bot: Bot, chat_id: int) -> None:
@@ -182,24 +219,24 @@ def build_dispatcher(
 
     @router.message(Command("delete"))
     async def delete(message: Message) -> None:
-        record = await admit_user(message, settings, store)
-        if record is None:
+        user_id = private_sender_id(message)
+        if user_id is None:
             return
-        logger.info("command=delete user_id=%s", record.user_id)
+        logger.info("command=delete user_id=%s", user_id)
         try:
-            await runtime.delete_user_data(record.user_id)
-            await asyncio.to_thread(store.mark_deleted, record.user_id)
+            await runtime.delete_user_data(user_id)
+            await asyncio.to_thread(store.mark_deleted, user_id)
         except Exception:
-            logger.exception("delete failed user_id=%s", record.user_id)
+            logger.exception("delete failed user_id=%s", user_id)
             await message.answer("Couldn't delete that data — try again?")
             return
         await message.answer(DELETE_MESSAGE)
 
     @router.message(Command("privacy"))
     async def privacy(message: Message) -> None:
-        if await admit_user(message, settings, store) is None:
+        if private_sender_id(message) is None:
             return
-        await message.answer(PRIVACY_MESSAGE)
+        await message.answer(privacy_message(settings))
 
     @router.message(Command("about"))
     async def about(message: Message) -> None:
@@ -230,12 +267,11 @@ def build_dispatcher(
         if not settings.is_admin(record.user_id):
             await message.answer("Admin only.")
             return
-        parts = (message.text or "").split()
-        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+        target = parse_user_id_arg(message.text)
+        if target is None:
             await message.answer("Usage: /block &lt;telegram_user_id&gt;")
             return
-        target = int(parts[1])
-        if settings.is_admin(target):
+        if blocked and (settings.is_admin(target) or target == record.user_id):
             await message.answer("Can't block an admin.")
             return
         await asyncio.to_thread(store.set_blocked, target, blocked)
@@ -348,9 +384,16 @@ async def run(settings: Settings) -> None:
     webhook_url = resolve_webhook_url(settings)
     logger.info("starting delivery=%s", "webhook" if webhook_url else "long polling")
 
+    store = UserStore(settings.db_path)
+    pruned = await asyncio.to_thread(store.prune_data, settings.data_retention_days)
+    if pruned["usage_rows"] or pruned["users"]:
+        logger.info(
+            "pruned expired data usage_rows=%d users=%d",
+            pruned["usage_rows"],
+            pruned["users"],
+        )
     runtime = AgentRuntime(settings)
     await asyncio.to_thread(runtime.start)
-    store = UserStore(settings.db_path)
     logger.info("agent runtime ready")
 
     bot = Bot(

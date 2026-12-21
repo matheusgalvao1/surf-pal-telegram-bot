@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     prompt_file: Path = Path("prompt/system.md")
     #: Delete conversations untouched for this long. 0 disables pruning.
     session_max_age_days: int = 7
+    #: Expire daily usage/rate-limit rows and inactive (non-blocked) user rows.
+    #: 0 disables expiry. Current-day quota counters are always retained.
+    data_retention_days: int = Field(default=30, ge=0)
 
     @field_validator("telegram_allowed_user_ids", "telegram_admin_user_ids", mode="before")
     @classmethod

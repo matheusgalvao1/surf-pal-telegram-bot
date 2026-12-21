@@ -235,3 +235,87 @@ async def test_private_chat_middleware_forwards_only_private_chats() -> None:
     assert await middleware(handler, group, {}) is None
     assert await middleware(handler, private, {}) == "ok"
     assert seen == [private]
+
+
+@pytest.mark.asyncio
+async def test_delete_failure_is_reported_and_not_marked(tmp_path: Path) -> None:
+    class FailingRuntime(FakeRuntime):
+        async def delete_user_data(self, user_id: int) -> None:
+            raise OSError("disk full")
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    dispatcher = build_dispatcher(settings, FailingRuntime(), store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 8, "/delete"))
+
+    assert "Couldn't delete" in bot.texts[-1]
+    assert store.get_user(8) is None
+
+
+@pytest.mark.asyncio
+async def test_blocked_user_can_still_delete_and_read_privacy(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, session_max_age_days=14, data_retention_days=45)
+    store = UserStore(settings.db_path)
+    store.set_blocked(12, True)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 12, "/privacy"))
+    await dispatcher.feed_update(bot, _update(2, 12, "/delete"))
+    await dispatcher.feed_update(bot, _update(3, 12, "hello"))
+
+    assert any("14 days" in text and "45 days" in text for text in bot.texts)
+    assert runtime.delete_calls == [12]
+    assert runtime.answers == []
+    assert any("isn't available" in text for text in bot.texts)
+
+
+@pytest.mark.asyncio
+async def test_allowlist_denied_user_can_delete_their_own_data(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_access_mode="allowlist", telegram_allowed_user_ids="7")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 555, "/delete"))
+
+    assert runtime.delete_calls == [555]
+    assert DELETE_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_admin_is_not_locked_out_by_an_old_block_and_can_clear_it(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_admin_user_ids="1")
+    store = UserStore(settings.db_path)
+    store.set_blocked(1, True)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 1, "hello"))
+    await dispatcher.feed_update(bot, _update(2, 1, "/unblock 1"))
+
+    assert runtime.answers == [(1, "hello")]
+    assert not store.get_user(1).blocked  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_block_rejects_non_ascii_overflowing_or_missing_ids(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_admin_user_ids="1")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    for update_id, text in enumerate(
+        ["/block", "/block abc", "/block 9223372036854775808", "/block ١٢"],
+        start=1,
+    ):
+        await dispatcher.feed_update(bot, _update(update_id, 1, text))
+
+    assert all("Usage:" in text for text in bot.texts)
+    assert store.stats()["users_blocked"] == 0

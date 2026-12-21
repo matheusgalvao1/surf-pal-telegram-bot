@@ -56,3 +56,34 @@ def test_mark_deleted_keeps_usage_but_clears_flag_on_next_contact(tmp_path: Path
 
     refreshed = store.ensure_user(9)
     assert refreshed.deleted_at is None
+
+
+def test_prune_data_expires_old_usage_and_inactive_users_but_keeps_blocks(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    from datetime import UTC, datetime
+
+    store = UserStore(tmp_path / "bot.db")
+    store.record_message(1, day="2026-11-01")
+    store.record_message(1, day="2026-12-21")
+    store.record_message(2, day="2026-11-01")
+    store.set_blocked(3, True)
+    store.record_message(3, day="2026-11-01")
+
+    with sqlite3.connect(tmp_path / "bot.db") as conn:
+        conn.execute(
+            "UPDATE users SET updated_at = ? WHERE user_id IN (2, 3)",
+            ("2026-11-01T00:00:00+00:00",),
+        )
+
+    pruned = store.prune_data(30, now=datetime(2026, 12, 21, tzinfo=UTC))
+
+    assert pruned == {"usage_rows": 3, "users": 1}
+    stats = store.stats(day="2026-12-21")
+    assert stats["users_blocked"] == 1
+    assert stats["messages_today"] == 1
+    assert store.get_user(1) is not None
+    assert store.get_user(2) is None
+    blocked = store.get_user(3)
+    assert blocked is not None and blocked.blocked

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 SCHEMA = """
@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS daily_usage (
     tool_calls INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, day)
 );
+
+CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day);
 """
 
 
@@ -157,6 +159,30 @@ class UserStore:
                 """,
                 (user_id, now, now, now),
             )
+
+    def prune_data(
+        self,
+        max_age_days: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Expire old usage counters and inactive non-blocked user records.
+
+        Current-day usage and moderation blocks are preserved so quotas and
+        bans cannot be reset by waiting for expiry.
+        """
+        if max_age_days <= 0:
+            return {"usage_rows": 0, "users": 0}
+        current = now or datetime.now(UTC)
+        cutoff_date = (current.date() - timedelta(days=max_age_days)).isoformat()
+        cutoff_iso = (current - timedelta(days=max_age_days)).isoformat()
+        with self._connect() as conn:
+            usage = conn.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff_date,)).rowcount
+            users = conn.execute(
+                "DELETE FROM users WHERE updated_at < ? AND blocked_at IS NULL",
+                (cutoff_iso,),
+            ).rowcount
+        return {"usage_rows": int(usage or 0), "users": int(users or 0)}
 
     def stats(self, *, day: str | None = None) -> dict[str, int]:
         day = day or _today()
