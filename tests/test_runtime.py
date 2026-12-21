@@ -521,3 +521,25 @@ def test_migration_rejects_legacy_display_name_shadowing_profile_key(tmp_path: P
     assert settings.spots_file.exists()
     assert target.read_text(encoding="utf-8") == original
     assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()
+
+
+def test_migration_rejects_whitespace_alias_shadowing_profile_key(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"legacy": {"name": "Legacy", "lat": -27.2, "lng": -48.5, '
+        '"aliases": [" reef "]}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = '{"spots": {"reef": {"name": "Reef A", "lat": -27.1, "lng": -48.4}}}'
+    target.write_text(original, encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert target.read_text(encoding="utf-8") == original
+    assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()

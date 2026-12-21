@@ -117,34 +117,39 @@ def _load_with_surf_pal(path: Path) -> dict[str, Any] | None:
 
 
 def _loader_tokens(loaded: dict[str, Any]) -> dict[str, Any]:
-    """The real loader's exact key/alias token mapping (never display names)."""
-    return {str(token).strip().lower(): spot for token, spot in loaded.items()}
+    """The real loader's exact key/alias token mapping (never stripped/names)."""
+    return {str(token).lower(): spot for token, spot in loaded.items()}
 
 
 def _display_name_conflicts(
     documents: list[tuple[dict[str, dict[str, Any]], dict[str, Any]]],
 ) -> list[str]:
-    """Reject display names that shadow a lookup key or another spot."""
-    all_tokens: dict[str, Any] = {}
-    for _entries, loaded in documents:
-        all_tokens.update(_loader_tokens(loaded))
-    display_seen: dict[str, Any] = {}
+    """Reject names/keys/aliases that resolve ambiguously across documents."""
+    seen: dict[str, Any] = {}
     conflicts: set[str] = set()
     for entries, loaded in documents:
         for key, raw in entries.items():
-            spot = loaded.get(key.strip().lower())
+            spot = loaded.get(key.lower())
             if spot is None:
                 continue
-            name = str(raw.get("name") or key).strip().lower()
-            if not name:
-                continue
-            token_spot = all_tokens.get(name)
-            if token_spot is not None and token_spot != spot:
-                conflicts.add(name)
-            existing = display_seen.get(name)
-            if existing is not None and existing != spot:
-                conflicts.add(name)
-            display_seen[name] = spot
+            tokens: set[str] = {key.lower(), key.strip().lower()}
+            name = str(raw.get("name") or key)
+            tokens.add(name.lower())
+            tokens.add(name.strip().lower())
+            aliases = raw.get("aliases") or []
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    alias_text = str(alias)
+                    tokens.add(alias_text.lower())
+                    tokens.add(alias_text.strip().lower())
+            tokens.discard("")
+            for token in tokens:
+                existing = seen.get(token)
+                if existing is not None and existing != spot:
+                    conflicts.add(token)
+                seen[token] = spot
     return sorted(conflicts)
 
 
@@ -250,16 +255,21 @@ def migrate_legacy_spots(settings: Settings) -> bool:
                 return False
             target_raw, target_json, target_entries = target_doc
             target_tokens = _loader_tokens(target_loaded)
-            conflicts = sorted(
+            conflicts = {
                 token
                 for token in set(legacy_tokens) & set(target_tokens)
                 if legacy_tokens[token] != target_tokens[token]
+            }
+            conflicts.update(
+                key
+                for key in set(legacy_entries) & set(target_entries)
+                if legacy_entries[key] != target_entries[key]
             )
             if conflicts:
                 logger.error(
                     "legacy spots migration stopped: conflicting keys/aliases %s exist "
                     "in profile user_id=%s or legacy source; resolve manually",
-                    ", ".join(conflicts),
+                    ", ".join(sorted(conflicts)),
                     owner_id,
                 )
                 return False
