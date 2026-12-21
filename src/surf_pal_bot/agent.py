@@ -116,21 +116,43 @@ def _load_with_surf_pal(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _resolved_tokens(loaded: dict[str, Any]) -> dict[str, Any]:
-    """Map every key/name/alias token the real loader can resolve to its spot."""
-    tokens: dict[str, Any] = {}
-    for token, spot in loaded.items():
-        tokens[str(token).strip().lower()] = spot
-        name = getattr(spot, "name", None)
-        if isinstance(name, str) and name.strip():
-            tokens[name.strip().lower()] = spot
-    return tokens
+def _loader_tokens(loaded: dict[str, Any]) -> dict[str, Any]:
+    """The real loader's exact key/alias token mapping (never display names)."""
+    return {str(token).strip().lower(): spot for token, spot in loaded.items()}
+
+
+def _display_name_conflicts(
+    documents: list[tuple[dict[str, dict[str, Any]], dict[str, Any]]],
+) -> list[str]:
+    """Reject display names that shadow a lookup key or another spot."""
+    all_tokens: dict[str, Any] = {}
+    for _entries, loaded in documents:
+        all_tokens.update(_loader_tokens(loaded))
+    display_seen: dict[str, Any] = {}
+    conflicts: set[str] = set()
+    for entries, loaded in documents:
+        for key, raw in entries.items():
+            spot = loaded.get(key.strip().lower())
+            if spot is None:
+                continue
+            name = str(raw.get("name") or key).strip().lower()
+            if not name:
+                continue
+            token_spot = all_tokens.get(name)
+            if token_spot is not None and token_spot != spot:
+                conflicts.add(name)
+            existing = display_seen.get(name)
+            if existing is not None and existing != spot:
+                conflicts.add(name)
+            display_seen[name] = spot
+    return sorted(conflicts)
 
 
 def _write_validated_spots(
     target: Path,
     raw: str,
     expected_tokens: dict[str, Any],
+    expected_entries: dict[str, dict[str, Any]],
 ) -> bool:
     """Atomically install a spots document only after surf-pal accepts it."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -145,13 +167,22 @@ def _write_validated_spots(
         if loaded is None:
             logger.error("candidate spots document was rejected by the surf-pal loader")
             return False
-        tokens = _resolved_tokens(loaded)
+        tokens = _loader_tokens(loaded)
         for token, expected in expected_tokens.items():
             if tokens.get(token) != expected:
                 logger.error(
                     "candidate spots document does not resolve %r as expected",
                     token,
                 )
+                return False
+        candidate_doc = _read_spots_document(tmp)
+        if candidate_doc is None:
+            logger.error("candidate spots document could not be parsed back")
+            return False
+        candidate_entries = candidate_doc[2]
+        for key, expected in expected_entries.items():
+            if candidate_entries.get(key) != expected:
+                logger.error("candidate spots document lost entry %r", key)
                 return False
         os.replace(tmp, target)
         return True
@@ -198,16 +229,16 @@ def migrate_legacy_spots(settings: Settings) -> bool:
         logger.error("legacy spots file %s is not a valid spots document; not migrating", legacy)
         return False
     legacy_raw, legacy_json, legacy_entries = legacy_doc
-    legacy_tokens = _resolved_tokens(legacy_loaded)
+    legacy_tokens = _loader_tokens(legacy_loaded)
     target = settings.profiles_dir / str(owner_id) / "spots.json"
-    target_tokens: dict[str, Any] = {}
 
     expected_tokens = dict(legacy_tokens)
+    expected_entries = dict(legacy_entries)
     if target.exists():
         target_doc = _read_spots_document(target)
         if target_doc is None:
             # Corrupt/partial JSON: replace with the validated legacy document.
-            if not _write_validated_spots(target, legacy_raw, expected_tokens):
+            if not _write_validated_spots(target, legacy_raw, expected_tokens, expected_entries):
                 return False
         else:
             target_loaded = _load_with_surf_pal(target)
@@ -218,7 +249,7 @@ def migrate_legacy_spots(settings: Settings) -> bool:
                 )
                 return False
             target_raw, target_json, target_entries = target_doc
-            target_tokens = _resolved_tokens(target_loaded)
+            target_tokens = _loader_tokens(target_loaded)
             conflicts = sorted(
                 token
                 for token in set(legacy_tokens) & set(target_tokens)
@@ -232,7 +263,17 @@ def migrate_legacy_spots(settings: Settings) -> bool:
                     owner_id,
                 )
                 return False
+            name_conflicts = _display_name_conflicts(
+                [(target_entries, target_loaded), (legacy_entries, legacy_loaded)]
+            )
+            if name_conflicts:
+                logger.error(
+                    "legacy spots migration stopped: ambiguous display names %s; resolve manually",
+                    ", ".join(name_conflicts),
+                )
+                return False
             expected_tokens = {**target_tokens, **legacy_tokens}
+            expected_entries = {**target_entries, **legacy_entries}
             merged_entries = {**target_entries, **legacy_entries}
             merged = dict(target_json)
             merged["spots"] = merged_entries
@@ -244,24 +285,36 @@ def migrate_legacy_spots(settings: Settings) -> bool:
             merged_raw = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
             if (
                 merged_entries != target_entries or merged_raw != target_raw
-            ) and not _write_validated_spots(target, merged_raw, expected_tokens):
+            ) and not _write_validated_spots(target, merged_raw, expected_tokens, expected_entries):
                 return False
     else:
-        if not _write_validated_spots(target, legacy_raw, expected_tokens):
+        name_conflicts = _display_name_conflicts([(legacy_entries, legacy_loaded)])
+        if name_conflicts:
+            logger.error(
+                "legacy spots migration stopped: ambiguous display names %s",
+                ", ".join(name_conflicts),
+            )
+            return False
+        if not _write_validated_spots(target, legacy_raw, expected_tokens, expected_entries):
             return False
 
     verified_loaded = _load_with_surf_pal(target)
-    if verified_loaded is None:
+    verified_doc = _read_spots_document(target)
+    if verified_loaded is None or verified_doc is None:
         logger.error("installed profile spots file %s is unreadable; keeping source", target)
         return False
-    verified_tokens = _resolved_tokens(verified_loaded)
+    verified_tokens = _loader_tokens(verified_loaded)
     missing = sorted(
         token for token, spot in expected_tokens.items() if verified_tokens.get(token) != spot
+    )
+    verified_entries = verified_doc[2]
+    missing.extend(
+        key for key, value in expected_entries.items() if verified_entries.get(key) != value
     )
     if missing:
         logger.error(
             "legacy spots migration verification failed for %s; keeping source",
-            ", ".join(missing),
+            ", ".join(sorted(set(missing))),
         )
         return False
 
