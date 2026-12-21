@@ -12,6 +12,7 @@ import faulthandler
 import logging
 import os
 import signal
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -26,7 +27,7 @@ from aiogram.types import BotCommand, Message, TelegramObject
 from .agent import AgentRuntime, BusyError, QuotaExceeded, TurnRejected
 from .config import Settings
 from .formatting import chunk_markdown, to_telegram_html
-from .inbox import PendingInbox
+from .inbox import InboxPersistenceError, PendingInbox
 from .users import LimitDecision, UserRecord, UserStore
 from .webhook import WEBHOOK_PATH, run_webhook
 
@@ -194,6 +195,21 @@ async def _send_with_retry(call: Callable[[], Awaitable[Any]]) -> Any:
     raise AssertionError("unreachable")
 
 
+async def _persist_inbox(call: Callable[[], object]) -> object:
+    """Retry transient SQLite lock errors; fail loudly if persistence still fails."""
+    for attempt in range(4):
+        try:
+            return await asyncio.to_thread(call)
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise InboxPersistenceError(str(exc)) from exc
+            if attempt == 3:
+                raise InboxPersistenceError(str(exc)) from exc
+            await asyncio.sleep(0.05 * (2**attempt))
+    raise AssertionError("unreachable")
+
+
 async def _reply(message: Message, text: str, **kwargs: Any) -> Any:
     return await _send_with_retry(lambda: message.answer(text, **kwargs))
 
@@ -241,6 +257,10 @@ def build_dispatcher(
     dispatcher = Dispatcher()
     dispatcher.message.outer_middleware(PrivateChatMiddleware())
     router = Router(name="surf-pal")
+    turn_locks: dict[int, asyncio.Lock] = {}
+
+    def turn_lock(user_id: int) -> asyncio.Lock:
+        return turn_locks.setdefault(user_id, asyncio.Lock())
 
     @router.message(CommandStart())
     async def start(message: Message) -> None:
@@ -283,26 +303,36 @@ def build_dispatcher(
         chat_id = int(message.chat.id)
         message_id = int(message.message_id)
         logger.info("command=delete user_id=%s", user_id)
-        try:
-            already_deleted = await asyncio.to_thread(
-                store.delete_already_completed, chat_id, message_id
-            )
-            if not already_deleted:
-                if inbox is not None:
-                    await asyncio.to_thread(
-                        inbox.delete_user_pending,
-                        user_id,
-                        before_message_id=message_id,
-                    )
-                await asyncio.to_thread(store.mark_delete_cutoff, chat_id, message_id)
-                await runtime.delete_user_data(user_id)
-                await asyncio.to_thread(store.mark_deleted, user_id)
-                await asyncio.to_thread(store.record_delete_completed, chat_id, message_id)
-        except Exception:
-            logger.exception("delete failed user_id=%s", user_id)
-            await _reply(message, "Couldn't delete that data — try again?")
-            return
-        await _reply(message, DELETE_MESSAGE)
+        async with turn_lock(user_id):
+            try:
+                already_deleted = await asyncio.to_thread(
+                    store.delete_already_completed, chat_id, message_id
+                )
+                if not already_deleted:
+                    if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
+                        logger.info(
+                            "ignoring obsolete delete user_id=%s message_id=%s",
+                            user_id,
+                            message_id,
+                        )
+                        return
+                    if inbox is not None:
+                        await asyncio.to_thread(
+                            inbox.delete_user_pending,
+                            user_id,
+                            before_message_id=message_id,
+                        )
+                    await asyncio.to_thread(store.mark_delete_cutoff, chat_id, message_id)
+                    await runtime.delete_user_data(user_id)
+                    await asyncio.to_thread(store.mark_deleted, user_id)
+                    await asyncio.to_thread(store.record_delete_completed, chat_id, message_id)
+            except InboxPersistenceError:
+                raise
+            except Exception:
+                logger.exception("delete failed user_id=%s", user_id)
+                await _reply(message, "Couldn't delete that data — try again?")
+                return
+            await _reply(message, DELETE_MESSAGE)
 
     @router.message(Command("privacy"))
     async def privacy(message: Message) -> None:
@@ -383,97 +413,108 @@ def build_dispatcher(
             )
             return
 
-        saved_reply: str | None = None
-        next_chunk = 0
-        if inbox is not None and update_id is not None:
-            saved_reply, next_chunk = await asyncio.to_thread(inbox.delivery_state, update_id)
-
-        async def prepare_turn() -> None:
-            # Re-check block and charge quota atomically once a turn slot exists.
-            if await asyncio.to_thread(
-                store.is_message_obsolete, int(message.chat.id), int(message.message_id)
-            ):
-                raise TurnRejected("deleted")
-            decision = await asyncio.to_thread(
-                store.consume_message,
-                record.user_id,
-                daily_cap=settings.user_daily_messages,
-                global_cap=settings.global_daily_messages,
-                burst_capacity=settings.user_burst_messages,
-                burst_window_seconds=settings.user_burst_window_seconds,
-                allow_blocked=settings.is_admin(record.user_id),
-                quota_key=f"{message.chat.id}:{message.message_id}",
-            )
-            if not decision.allowed:
-                if decision.reason == "blocked":
-                    raise TurnRejected("blocked")
-                raise QuotaExceeded(decision)
-
-        if saved_reply is not None:
-            logger.info(
-                "resuming delivery user_id=%s update_id=%s chunk=%d",
-                record.user_id,
-                update_id,
-                next_chunk,
-            )
-            answer = saved_reply
-        else:
-            logger.info("message user_id=%s chars=%d", record.user_id, len(text))
-            typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
-            try:
-                answer = await runtime.answer(record.user_id, text, prepare=prepare_turn)
-            except QuotaExceeded as exc:
+        chat_id = int(message.chat.id)
+        message_id = int(message.message_id)
+        async with turn_lock(record.user_id):
+            if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
                 logger.info(
-                    "quota_rejected user_id=%s reason=%s retry_after=%s",
+                    "dropping obsolete message user_id=%s message_id=%s",
                     record.user_id,
-                    exc.decision.reason,
-                    exc.decision.retry_after_seconds,
+                    message_id,
                 )
-                answer = limit_message(exc.decision, settings)
-            except TurnRejected as exc:
-                logger.info("turn rejected user_id=%s reason=%s", record.user_id, exc.reason)
-                if exc.reason == "deleted":
-                    return
-                if exc.reason == "blocked":
-                    answer = "This bot isn't available for your account."
-                else:
-                    answer = "Couldn't start that turn right now — try again shortly."
-            except BusyError as exc:
-                logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
-                if exc.reason == "user":
-                    answer = (
-                        "I'm still working on your previous question — give me a moment "
-                        "and try again."
+                return
+
+            saved_reply: str | None = None
+            next_chunk = 0
+            if inbox is not None and update_id is not None:
+                saved_reply, next_chunk = await _persist_inbox(
+                    lambda: inbox.delivery_state(update_id)
+                )
+
+            async def prepare_turn() -> None:
+                # Re-check block and charge quota atomically once a turn slot exists.
+                if await asyncio.to_thread(store.is_message_obsolete, chat_id, message_id):
+                    raise TurnRejected("deleted")
+                decision = await asyncio.to_thread(
+                    store.consume_message,
+                    record.user_id,
+                    daily_cap=settings.user_daily_messages,
+                    global_cap=settings.global_daily_messages,
+                    burst_capacity=settings.user_burst_messages,
+                    burst_window_seconds=settings.user_burst_window_seconds,
+                    allow_blocked=settings.is_admin(record.user_id),
+                    quota_key=f"{chat_id}:{message_id}",
+                )
+                if not decision.allowed:
+                    if decision.reason == "blocked":
+                        raise TurnRejected("blocked")
+                    raise QuotaExceeded(decision)
+
+            if saved_reply is not None:
+                logger.info(
+                    "resuming delivery user_id=%s update_id=%s chunk=%d",
+                    record.user_id,
+                    update_id,
+                    next_chunk,
+                )
+                answer = saved_reply
+            else:
+                logger.info("message user_id=%s chars=%d", record.user_id, len(text))
+                typing = asyncio.create_task(_keep_typing(bot, message.chat.id))
+                try:
+                    answer = await runtime.answer(record.user_id, text, prepare=prepare_turn)
+                except QuotaExceeded as exc:
+                    logger.info(
+                        "quota_rejected user_id=%s reason=%s retry_after=%s",
+                        record.user_id,
+                        exc.decision.reason,
+                        exc.decision.retry_after_seconds,
                     )
-                else:
-                    answer = "The lineup is packed right now — try again in a minute."
-            except TimeoutError:
-                logger.warning("agent timed out user_id=%s", record.user_id)
-                answer = "That one timed out. Try again, or ask a narrower question."
-            except Exception:
-                logger.exception("agent failed user_id=%s", record.user_id)
-                answer = "Something broke on my side. Try again in a moment."
-            finally:
-                typing.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await typing
+                    answer = limit_message(exc.decision, settings)
+                except TurnRejected as exc:
+                    logger.info("turn rejected user_id=%s reason=%s", record.user_id, exc.reason)
+                    if exc.reason == "deleted":
+                        return
+                    if exc.reason == "blocked":
+                        answer = "This bot isn't available for your account."
+                    else:
+                        answer = "Couldn't start that turn right now — try again shortly."
+                except BusyError as exc:
+                    logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
+                    if exc.reason == "user":
+                        answer = (
+                            "I'm still working on your previous question — give me a moment "
+                            "and try again."
+                        )
+                    else:
+                        answer = "The lineup is packed right now — try again in a minute."
+                except TimeoutError:
+                    logger.warning("agent timed out user_id=%s", record.user_id)
+                    answer = "That one timed out. Try again, or ask a narrower question."
+                except Exception:
+                    logger.exception("agent failed user_id=%s", record.user_id)
+                    answer = "Something broke on my side. Try again in a moment."
+                finally:
+                    typing.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await typing
 
-            if not answer:
-                answer = "I couldn't put an answer together from that. Try rephrasing?"
-            if inbox is not None and update_id is not None:
-                await asyncio.to_thread(inbox.save_reply, update_id, answer)
-                next_chunk = 0
+                if not answer:
+                    answer = "I couldn't put an answer together from that. Try rephrasing?"
+                if inbox is not None and update_id is not None:
+                    await _persist_inbox(lambda: inbox.save_reply(update_id, answer))
+                    next_chunk = 0
 
-        async def mark_chunk_sent(index: int) -> None:
-            if inbox is not None and update_id is not None:
-                await asyncio.to_thread(inbox.advance_delivery, update_id, index)
+            async def mark_chunk_sent(index: int) -> None:
+                if inbox is not None and update_id is not None:
+                    await _persist_inbox(lambda: inbox.advance_delivery(update_id, index))
 
-        await _send_answer(
-            message,
-            answer,
-            start_index=next_chunk,
-            progress=mark_chunk_sent,
-        )
+            await _send_answer(
+                message,
+                answer,
+                start_index=next_chunk,
+                progress=mark_chunk_sent,
+            )
 
     @router.message()
     async def on_other(message: Message) -> None:

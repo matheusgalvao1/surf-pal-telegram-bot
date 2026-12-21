@@ -696,3 +696,152 @@ async def test_delete_purges_only_older_pending_updates(tmp_path: Path) -> None:
     assert runtime.delete_calls == [5]
     assert store.is_message_obsolete(5, 9) is True
     assert store.is_message_obsolete(5, 11) is False
+
+
+@pytest.mark.asyncio
+async def test_obsolete_delete_cannot_erase_newer_data(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.mark_delete_cutoff(5, 11)
+    store.record_delete_completed(5, 11)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(9, 5, "/delete", message_id=9))
+
+    assert runtime.delete_calls == []
+    assert DELETE_MESSAGE not in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_inflight_reply_chunks_drain_before_delete_confirmation(tmp_path: Path) -> None:
+    class LongRuntime(FakeRuntime):
+        async def answer(self, user_id: int, text: str, *, prepare: Any = None) -> str:
+            if prepare is not None:
+                await prepare()
+            self.answers.append((user_id, text))
+            return "a" * 4000
+
+    class SlowFirstChunkBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.first_chunk = asyncio.Event()
+            self.release = asyncio.Event()
+            self.sends = 0
+
+        async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+            result = await super().__call__(method, request_timeout)
+            if type(method).__name__ == "SendMessage":
+                self.sends += 1
+                if self.sends == 1:
+                    self.first_chunk.set()
+                    await self.release.wait()
+            return result
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = LongRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = SlowFirstChunkBot()
+
+    text_task = asyncio.create_task(
+        dispatcher.feed_update(bot, _update(10, 5, "hello", message_id=10))
+    )
+    await asyncio.wait_for(bot.first_chunk.wait(), timeout=2)
+    delete_task = asyncio.create_task(
+        dispatcher.feed_update(bot, _update(11, 5, "/delete", message_id=11))
+    )
+    await asyncio.sleep(0.05)
+    assert runtime.delete_calls == []
+    assert bot.sends == 1
+
+    bot.release.set()
+    await asyncio.gather(text_task, delete_task)
+
+    assert runtime.delete_calls == [5]
+    nonempty = [text for text in bot.texts if text]
+    assert len(nonempty) == 3
+    assert nonempty[-1] == DELETE_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_transient_inbox_write_failure_retries_save_reply(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    from surf_pal_bot.inbox import PendingInbox
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    update = _update(12, 5, "hello", message_id=120)
+    inbox.accept(12, update.model_dump_json(), user_id=5, message_id=120)
+    original = inbox.save_reply
+    attempts = 0
+
+    def flaky_save_reply(update_id: int, reply: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        original(update_id, reply)
+
+    monkeypatch.setattr(inbox, "save_reply", flaky_save_reply)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, update, update_id=12)
+
+    assert attempts == 2
+    assert len(runtime.answers) == 1
+    assert "Sweet waves." in bot.texts
+    assert inbox.delivery_state(12) == ("Sweet waves.", 1)
+
+
+@pytest.mark.asyncio
+async def test_persistent_inbox_failure_keeps_pending_row(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+
+    from surf_pal_bot.inbox import InboxPersistenceError, PendingInbox
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    update = _update(13, 5, "hello", message_id=130)
+    inbox.accept(13, update.model_dump_json(), user_id=5, message_id=130)
+
+    def always_locked(update_id: int, reply: str) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(inbox, "save_reply", always_locked)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    with pytest.raises(InboxPersistenceError):
+        await dispatcher.feed_update(bot, update, update_id=13)
+    assert [row.update_id for row in inbox.pending()] == [13]
+
+
+@pytest.mark.asyncio
+async def test_saved_reply_resume_respects_delete_cutoff(tmp_path: Path) -> None:
+    from surf_pal_bot.inbox import PendingInbox
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    inbox = PendingInbox(settings.db_path)
+    update = _update(14, 5, "hello", message_id=90)
+    inbox.accept(14, update.model_dump_json(), user_id=5, message_id=90)
+    inbox.save_reply(14, "old reply")
+    store.mark_delete_cutoff(5, 100)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store, inbox=inbox)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, update, update_id=14)
+
+    assert bot.texts == []
+    assert runtime.answers == []

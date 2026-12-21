@@ -21,7 +21,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, Telegra
 from aiogram.types import Update
 from aiohttp import ClientSession, ClientTimeout, web
 
-from .inbox import MemoryInbox, PendingInbox
+from .inbox import InboxPersistenceError, MemoryInbox, PendingInbox
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,11 @@ def build_app(
             return "retry", max(1.0, float(exc.retry_after))
         except (TelegramNetworkError, TelegramServerError) as exc:
             logger.warning("retryable Telegram error update_id=%s: %s", update.update_id, exc)
+            return "retry", RETRY_BACKOFF_SECONDS
+        except InboxPersistenceError as exc:
+            logger.warning(
+                "retryable inbox persistence error update_id=%s: %s", update.update_id, exc
+            )
             return "retry", RETRY_BACKOFF_SECONDS
         except Exception:
             logger.exception("failed to handle update_id=%s", update.update_id)

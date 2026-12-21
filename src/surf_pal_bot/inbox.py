@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS completed_updates (
 """
 
 
+class InboxPersistenceError(RuntimeError):
+    """Inbox persistence could not be completed durably."""
+
+
 @dataclass(frozen=True)
 class PendingUpdate:
     update_id: int
@@ -117,6 +121,53 @@ class PendingInbox:
                     "message_id = COALESCE(message_id, ?) WHERE update_id = ?",
                     (owner, message_id, int(update_id)),
                 )
+            # Preserve quota decisions made by the previous update_id-keyed
+            # schema for rows that are still pending across the upgrade.
+            old_quota_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'update_quotas'"
+            ).fetchone()
+            if old_quota_table is not None:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS turn_quotas (
+                        quota_key TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        day TEXT NOT NULL,
+                        allowed INTEGER NOT NULL,
+                        reason TEXT,
+                        retry_after_seconds INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                migrated = conn.execute(
+                    """
+                    SELECT p.user_id AS pending_user_id, p.message_id AS pending_message_id,
+                           q.day, q.allowed, q.reason, q.retry_after_seconds, q.created_at
+                    FROM pending_updates p
+                    JOIN update_quotas q ON q.update_id = p.update_id
+                    WHERE p.user_id IS NOT NULL AND p.message_id IS NOT NULL
+                    """
+                ).fetchall()
+                for row in migrated:
+                    quota_key = f"{int(row[0])}:{int(row[1])}"
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO turn_quotas
+                            (quota_key, user_id, day, allowed, reason,
+                             retry_after_seconds, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            quota_key,
+                            int(row[0]),
+                            row[2],
+                            int(row[3]),
+                            row[4],
+                            int(row[5]),
+                            row[6],
+                        ),
+                    )
             conn.commit()
         except Exception:
             conn.rollback()
