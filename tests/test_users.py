@@ -150,3 +150,38 @@ def test_concurrent_consume_respects_global_cap(tmp_path: Path) -> None:
 
     assert sum(results) == 10
     assert store.stats()["messages_total"] == 10
+
+
+def test_opens_older_database_and_adds_new_rate_limit_state(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "bot.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                blocked_at TEXT,
+                deleted_at TEXT
+            );
+            CREATE TABLE daily_usage (
+                user_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                messages INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, day)
+            );
+            INSERT INTO users VALUES (7, '2026-12-21', '2026-12-21', NULL, NULL);
+            INSERT INTO daily_usage VALUES (7, '2026-12-21', 2, 10, 5, 1);
+            """
+        )
+
+    store = UserStore(path)
+
+    assert store.get_user(7) is not None
+    assert store.stats(day="2026-12-21")["messages_today"] == 2
+    assert store.consume_message(7, burst_capacity=1, burst_window_seconds=60).allowed
