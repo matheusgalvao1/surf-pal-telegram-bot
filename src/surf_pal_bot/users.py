@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS delete_commands (
     completed_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
+
+CREATE TABLE IF NOT EXISTS reset_commands (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    completed_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 """
 
 
@@ -426,6 +433,24 @@ class UserStore:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO delete_commands (chat_id, message_id, completed_at)
+                VALUES (?, ?, ?)
+                """,
+                (chat_id, message_id, _now()),
+            )
+
+    def reset_already_completed(self, chat_id: int, message_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM reset_commands WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+        return row is not None
+
+    def record_reset_completed(self, chat_id: int, message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO reset_commands (chat_id, message_id, completed_at)
                 VALUES (?, ?, ?)
                 """,
                 (chat_id, message_id, _now()),

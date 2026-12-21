@@ -317,14 +317,22 @@ def build_dispatcher(
         record = await admit_user(message, settings, store)
         if record is None:
             return
+        chat_id = int(message.chat.id)
+        message_id = int(message.message_id)
         logger.info("command=reset user_id=%s", record.user_id)
-        try:
-            await runtime.reset_user(record.user_id)
-        except Exception:
-            logger.exception("reset failed user_id=%s", record.user_id)
-            await _reply(message, "Couldn't clear that one — try again?")
-            return
-        await _reply(message, RESET_MESSAGE)
+        async with turn_lock(record.user_id):
+            try:
+                already_reset = await asyncio.to_thread(
+                    store.reset_already_completed, chat_id, message_id
+                )
+                if not already_reset:
+                    await runtime.reset_user(record.user_id)
+                    await asyncio.to_thread(store.record_reset_completed, chat_id, message_id)
+            except Exception:
+                logger.exception("reset failed user_id=%s", record.user_id)
+                await _reply(message, "Couldn't clear that one — try again?")
+                return
+            await _reply(message, RESET_MESSAGE)
 
     @router.message(Command("delete"))
     async def delete(message: Message) -> None:

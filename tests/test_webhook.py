@@ -744,3 +744,68 @@ async def test_failed_inbox_read_does_not_evict_reply_cache() -> None:
         assert cache.get(77) == ("saved reply", 0)
     finally:
         await client.close()
+
+
+async def test_completion_write_failure_retries_without_redispatching() -> None:
+    class FlakyCompleteInbox(FakeInbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.complete_failures = 1
+
+        def complete(self, update_id: int) -> None:
+            if self.complete_failures:
+                self.complete_failures -= 1
+                raise OSError("database is locked")
+            super().complete(update_id)
+
+    inbox = FlakyCompleteInbox()
+    dispatcher = FakeDispatcher()
+    app = build_app(FakeBot(), dispatcher, SECRET, inbox=inbox)  # type: ignore[arg-type]
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(66), headers=_headers())
+        assert response.status == 200
+        await asyncio.wait_for(dispatcher.handled.wait(), timeout=2)
+        for _ in range(100):
+            if 66 in inbox.completed:
+                break
+            await asyncio.sleep(0.02)
+        assert dispatcher.updates and [u.update_id for u in dispatcher.updates] == [66]
+        assert inbox.completed == {66}
+    finally:
+        await client.close()
+
+
+async def test_pruned_deferred_row_reconciles_cache_and_retry_flag() -> None:
+    from surf_pal_bot.inbox import ReplyCache
+    from surf_pal_bot.webhook import RETRY_PENDING_KEY
+
+    inbox = FakeInbox()
+    inbox.accept(67, _payload(67), user_id=1, message_id=67)
+    inbox.defer(67, 60)
+    cache = ReplyCache()
+    cache.set(67, 1, 67, "saved", 0)
+    app = build_app(
+        FakeBot(),
+        FakeDispatcher(),
+        SECRET,
+        inbox=inbox,  # type: ignore[arg-type]
+        reply_cache=cache,
+    )
+    client = await _client(app)
+    try:
+        for _ in range(100):
+            if app[RETRY_PENDING_KEY][0]:
+                break
+            await asyncio.sleep(0.02)
+        assert app[RETRY_PENDING_KEY][0] is True
+
+        inbox.complete(67)  # simulate pruning removing the pending row
+        for _ in range(100):
+            if cache.get(67) is None and app[RETRY_PENDING_KEY][0] is False:
+                break
+            await asyncio.sleep(0.02)
+        assert cache.get(67) is None
+        assert app[RETRY_PENDING_KEY][0] is False
+    finally:
+        await client.close()

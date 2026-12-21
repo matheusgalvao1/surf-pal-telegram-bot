@@ -1013,3 +1013,18 @@ async def test_delete_evicts_only_older_cached_replies(tmp_path: Path) -> None:
 
     assert cache.get(20) is None
     assert cache.get(22) == ("newer pending reply", 0)
+
+
+@pytest.mark.asyncio
+async def test_reset_replay_does_not_wipe_newer_conversation(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    update = _update(30, 5, "/reset", message_id=300)
+
+    await dispatcher.feed_update(bot, update)
+    await dispatcher.feed_update(bot, update)
+
+    assert runtime.reset_calls == [5]

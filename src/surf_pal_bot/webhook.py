@@ -144,19 +144,24 @@ def build_app(
         try:
             outcome, delay = await dispatch_update(update)
             if outcome == "done":
-                try:
-                    await asyncio.to_thread(queue.complete, update_id)
-                    if reply_cache is not None:
-                        reply_cache.pop(update_id)
-                except Exception:
-                    logger.exception("could not complete pending update_id=%s", update_id)
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(
-                            queue.schedule_retry,
+                # The handler already ran (and may have external side effects);
+                # retry only the completion write, never redispatch it.
+                completion_delay = 0.1
+                while True:
+                    try:
+                        await asyncio.to_thread(queue.complete, update_id)
+                        if reply_cache is not None:
+                            reply_cache.pop(update_id)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "could not complete pending update_id=%s; retrying",
                             update_id,
-                            RETRY_BACKOFF_SECONDS,
-                            max_delivery_attempts,
                         )
+                        await asyncio.sleep(completion_delay)
+                        completion_delay = min(completion_delay * 2, 2.0)
             elif outcome == "defer":
                 try:
                     deferred = await asyncio.to_thread(queue.defer, update_id, delay)
@@ -257,7 +262,7 @@ def build_app(
                 task.add_done_callback(tasks.discard)
 
             retry_pending[0] = future_wait is not None and accepting[0]
-            timeout = 1.0 if future_wait is None else max(0.0, future_wait)
+            timeout = 1.0 if future_wait is None else max(0.0, min(1.0, future_wait))
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=timeout)
 
