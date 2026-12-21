@@ -138,30 +138,33 @@ def build_app(
             return "done", 0.0
         return "done", 0.0
 
+    async def finalize_completion(update_id: int) -> None:
+        # The handler already ran (or its retry budget is exhausted); retry only
+        # the completion write, never redispatch it.
+        completion_delay = 0.1
+        while True:
+            try:
+                await asyncio.to_thread(queue.complete, update_id)
+                if reply_cache is not None:
+                    reply_cache.pop(update_id)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "could not complete pending update_id=%s; retrying",
+                    update_id,
+                )
+                await asyncio.sleep(completion_delay)
+                completion_delay = min(completion_delay * 2, 2.0)
+
     async def run_one(update_id: int, update: Update) -> None:
         outcome = "done"
         delay = 0.0
         try:
             outcome, delay = await dispatch_update(update)
             if outcome == "done":
-                # The handler already ran (and may have external side effects);
-                # retry only the completion write, never redispatch it.
-                completion_delay = 0.1
-                while True:
-                    try:
-                        await asyncio.to_thread(queue.complete, update_id)
-                        if reply_cache is not None:
-                            reply_cache.pop(update_id)
-                        break
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "could not complete pending update_id=%s; retrying",
-                            update_id,
-                        )
-                        await asyncio.sleep(completion_delay)
-                        completion_delay = min(completion_delay * 2, 2.0)
+                await finalize_completion(update_id)
             elif outcome == "defer":
                 try:
                     deferred = await asyncio.to_thread(queue.defer, update_id, delay)
@@ -190,10 +193,7 @@ def build_app(
                             "update_id=%s exhausted delivery attempts or vanished; dropping",
                             update_id,
                         )
-                        with contextlib.suppress(Exception):
-                            await asyncio.to_thread(queue.complete, update_id)
-                            if reply_cache is not None:
-                                reply_cache.pop(update_id)
+                        await finalize_completion(update_id)
         finally:
             inflight.pop(update_id, None)
             if accepting[0]:

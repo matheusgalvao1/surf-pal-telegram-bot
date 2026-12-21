@@ -341,6 +341,42 @@ class AgentRuntime:
         """Synchronous compatibility wrapper for clearing one conversation."""
         self._clear_session(user_id)
 
+    def snapshot_session_files(self, user_id: int) -> list[str]:
+        """List files belonging to the current session generation."""
+        session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
+        if not session_dir.is_dir():
+            return []
+        return sorted(
+            str(path.relative_to(session_dir)) for path in session_dir.rglob("*") if path.is_file()
+        )
+
+    def reset_session_files(self, user_id: int, relative_paths: list[str]) -> None:
+        """Remove only files from a previously snapshotted session generation."""
+        base = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
+        if not base.is_dir():
+            return
+        root = base.resolve()
+        for relative in relative_paths:
+            try:
+                path = (base / relative).resolve()
+            except OSError:
+                continue
+            if root not in path.parents:
+                continue
+            if path.is_file() or path.is_symlink():
+                path.unlink(missing_ok=True)
+        # Clean up empty directories, including the session root when nothing newer remains.
+        directories = sorted(
+            (path for path in base.rglob("*") if path.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for directory in directories:
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+        with contextlib.suppress(OSError):
+            base.rmdir()
+
     async def reset_user(self, user_id: int) -> None:
         """Forget one user's conversation, serialized against an active turn.
 

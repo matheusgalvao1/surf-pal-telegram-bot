@@ -809,3 +809,53 @@ async def test_pruned_deferred_row_reconciles_cache_and_retry_flag() -> None:
         assert app[RETRY_PENDING_KEY][0] is False
     finally:
         await client.close()
+
+
+async def test_exhausted_retry_completion_failure_uses_completion_only_retry(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from aiogram.exceptions import TelegramRetryAfter
+
+    monkeypatch.setattr("surf_pal_bot.webhook.RETRY_BACKOFF_SECONDS", 0.01)
+
+    class FlakyCompleteInbox(FakeInbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.complete_failures = 1
+
+        def complete(self, update_id: int) -> None:
+            if self.complete_failures:
+                self.complete_failures -= 1
+                raise OSError("database is locked")
+            super().complete(update_id)
+
+    class DispatchCountDispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def feed_update(self, bot: Any, update: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            raise TelegramRetryAfter(SimpleNamespace(), "flood", retry_after=60)
+
+    inbox = FlakyCompleteInbox()
+    dispatcher = DispatchCountDispatcher()
+    app = build_app(
+        FakeBot(),
+        dispatcher,
+        SECRET,
+        max_delivery_attempts=1,
+        inbox=inbox,  # type: ignore[arg-type]
+    )
+    client = await _client(app)
+    try:
+        response = await client.post(WEBHOOK_PATH, json=_payload(68), headers=_headers())
+        assert response.status == 200
+        for _ in range(100):
+            if 68 in inbox.completed:
+                break
+            await asyncio.sleep(0.02)
+        assert dispatcher.calls == 1
+        assert inbox.completed == {68}
+    finally:
+        await client.close()

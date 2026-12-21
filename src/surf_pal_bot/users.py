@@ -11,6 +11,7 @@ networked store.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -70,6 +71,14 @@ CREATE TABLE IF NOT EXISTS reset_commands (
     chat_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
     completed_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS reset_intents (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    session_files TEXT NOT NULL,
+    created_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
 """
@@ -436,6 +445,31 @@ class UserStore:
                 VALUES (?, ?, ?)
                 """,
                 (chat_id, message_id, _now()),
+            )
+
+    def get_reset_intent(self, chat_id: int, message_id: int) -> list[str] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT session_files FROM reset_intents WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(str(row["session_files"]))
+        except json.JSONDecodeError:
+            return []
+        return [str(item) for item in value] if isinstance(value, list) else []
+
+    def save_reset_intent(self, chat_id: int, message_id: int, session_files: list[str]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO reset_intents
+                    (chat_id, message_id, session_files, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, message_id, json.dumps(session_files), _now()),
             )
 
     def reset_already_completed(self, chat_id: int, message_id: int) -> bool:

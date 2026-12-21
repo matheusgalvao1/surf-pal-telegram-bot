@@ -58,6 +58,12 @@ class FakeRuntime:
     async def reset_user(self, user_id: int) -> None:
         self.reset_calls.append(user_id)
 
+    def snapshot_session_files(self, user_id: int) -> list[str]:
+        return []
+
+    def reset_session_files(self, user_id: int, relative_paths: list[str]) -> None:
+        self.reset_calls.append(user_id)
+
     async def delete_user_data(self, user_id: int) -> None:
         self.delete_calls.append(user_id)
 
@@ -1028,3 +1034,38 @@ async def test_reset_replay_does_not_wipe_newer_conversation(tmp_path: Path) -> 
     await dispatcher.feed_update(bot, update)
 
     assert runtime.reset_calls == [5]
+
+
+@pytest.mark.asyncio
+async def test_reset_retry_clears_only_original_session_generation(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import AgentRuntime
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = AgentRuntime(settings)
+    session_dir = settings.sessions_dir / "session_tg-5"
+    session_dir.mkdir(parents=True)
+    old_file = session_dir / "old.json"
+    old_file.write_text('{"old": true}', encoding="utf-8")
+    original_record = store.record_reset_completed
+
+    def fail_once(chat_id: int, message_id: int) -> None:
+        store.record_reset_completed = original_record
+        raise OSError("disk full")
+
+    store.record_reset_completed = fail_once  # type: ignore[method-assign]
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+    update = _update(30, 5, "/reset", message_id=300)
+
+    await dispatcher.feed_update(bot, update)
+    assert not old_file.exists()
+    assert "Couldn't clear" in bot.texts[-1]
+
+    newer_file = session_dir / "new.json"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    newer_file.write_text('{"new": true}', encoding="utf-8")
+    await dispatcher.feed_update(bot, update)
+
+    assert newer_file.exists()
+    assert "Couldn't clear" not in bot.texts[-1]

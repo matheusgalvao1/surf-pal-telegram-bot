@@ -326,7 +326,15 @@ def build_dispatcher(
                     store.reset_already_completed, chat_id, message_id
                 )
                 if not already_reset:
-                    await runtime.reset_user(record.user_id)
+                    snapshot = await asyncio.to_thread(store.get_reset_intent, chat_id, message_id)
+                    if snapshot is None:
+                        snapshot = await asyncio.to_thread(
+                            runtime.snapshot_session_files, record.user_id
+                        )
+                        await asyncio.to_thread(
+                            store.save_reset_intent, chat_id, message_id, snapshot
+                        )
+                    await asyncio.to_thread(runtime.reset_session_files, record.user_id, snapshot)
                     await asyncio.to_thread(store.record_reset_completed, chat_id, message_id)
             except Exception:
                 logger.exception("reset failed user_id=%s", record.user_id)
