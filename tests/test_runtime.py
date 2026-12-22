@@ -47,8 +47,9 @@ async def test_agent_gets_skill_and_reference_tool(tmp_path: Path) -> None:
     assert "read_skill_reference" in agent.tool_names
     # Persona comes from prompt/system.md, the skill block from the plugin.
     assert "Chicken Joe" in (agent.system_prompt or "")
-    assert "## Current time" in (agent.system_prompt or "")
-    assert "America/Sao_Paulo" in (agent.system_prompt or "")
+    assert "## Current time" not in (agent.system_prompt or "")
+    assert "America/Sao_Paulo" not in (agent.system_prompt or "")
+    assert "get_local_time" in agent.tool_names
     assert "surf-pal" in str(agent.system_prompt_content)
 
 
@@ -579,4 +580,16 @@ def test_agent_clock_uses_default_spot_timezone_when_saved(tmp_path: Path) -> No
     fallback_prompt = runtime.build_agent(8).system_prompt or ""
 
     assert "Local (Europe/Lisbon)" in prompt
-    assert "Local (America/Sao_Paulo)" in fallback_prompt
+    assert "## Current time" not in fallback_prompt
+    assert "America/Sao_Paulo" not in fallback_prompt
+
+
+def test_mcp_child_env_strips_global_timezone() -> None:
+    from surf_pal_bot.agent import mcp_child_env
+
+    settings = _settings(Path("/tmp"))
+    env = mcp_child_env(settings, {"SURF_PAL_TIMEZONE": "America/Sao_Paulo", "PATH": "/bin"})
+
+    assert env["SURF_PAL_TIMEZONE"] == ""
+    assert env["PATH"] == "/bin"
+    assert "SURF_PAL_TIMEZONE" not in settings.mcp_env()

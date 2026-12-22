@@ -16,14 +16,18 @@ def test_prompt_ships_with_the_repo_and_loads() -> None:
 
 def test_guardrails_survive_persona_edits() -> None:
     """If these lines ever go missing, the bot starts inventing forecasts."""
-    text = load_system_prompt(PROMPT)
+    text = " ".join(load_system_prompt(PROMPT).split())
     for rule in (
         "Never answer conditions from memory",
         "activate the `surf-pal` skill first",
         "read_skill_reference",
         "Quote numbers, units and local times exactly",
-        "Use the `Current time` section appended below as the only clock",
+        "Location first",
+        "When a `Current time` section is appended below, it is the only clock",
+        "If the `Current time` section is absent",
+        "do not answer with UTC or another city's",
         "call the relevant surf-pal tool in this turn",
+        "get_local_time",
     ):
         assert rule in text, f"prompt lost a guardrail: {rule}"
 
@@ -46,7 +50,7 @@ def test_empty_prompt_fails_loudly(tmp_path: Path) -> None:
         load_system_prompt(empty)
 
 
-def test_current_time_context_uses_configured_timezone() -> None:
+def test_current_time_context_uses_spot_timezone() -> None:
     from datetime import UTC, datetime
 
     text = current_time_context(
@@ -54,14 +58,17 @@ def test_current_time_context_uses_configured_timezone() -> None:
         now=datetime(2026, 12, 22, 11, 36, tzinfo=UTC),
     )
 
+    assert text is not None
     assert "2026-12-22 11:36 UTC" in text
     assert "America/Sao_Paulo" in text
     assert "2026-12-22 08:36" in text
     assert "Never infer the current time" in text
 
 
-def test_current_time_context_falls_back_to_utc_for_unknown_zone() -> None:
+def test_current_time_context_has_no_fallback_timezone() -> None:
     from datetime import UTC, datetime
 
-    text = current_time_context("Not/AZone", now=datetime(2026, 12, 22, 11, 36, tzinfo=UTC))
-    assert "Local (UTC)" in text
+    now = datetime(2026, 12, 22, 11, 36, tzinfo=UTC)
+    assert current_time_context(None, now=now) is None
+    assert current_time_context("", now=now) is None
+    assert current_time_context("Not/AZone", now=now) is None

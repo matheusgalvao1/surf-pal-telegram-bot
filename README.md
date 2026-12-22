@@ -37,7 +37,10 @@ uv run surf-pal-bot
 Open-Meteo's keyless 10,000 quota units/day tier with a 7-day horizon, with
 local reservations capped by `SURF_PAL_DAILY_CALL_BUDGET` (default 9000).
 Telegram replies default to metric units (m, m/s, °C) and derive each break's
-local timezone from its coordinates, falling back to `SURF_PAL_TIMEZONE`.
+local timezone from its coordinates. There is no global default timezone: a new
+user has no local clock or `Current time` block until they name and save a spot.
+If they ask the time or surf before that, the bot asks where they are interested
+in first.
 
 ## Deploy
 
@@ -103,6 +106,11 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
   while the machine is warm once it has been idle for `SESSION_MAX_AGE_DAYS`
   (7). The model sees the last `CONTEXT_WINDOW_MESSAGES` messages (40 ≈ 10
   exchanges by default, to keep open-access costs bounded).
+- The per-turn clock is computed from the user's default saved spot coordinates;
+  profiles without a spot get no clock and are prompted to ask where the user is
+  interested in. A profile-scoped `get_local_time` tool can resolve the clock
+  after a spot is saved in the same turn. No global fallback timezone is passed
+  to the bot or the MCP subprocess.
 - Open-access safeguards: per-user burst token bucket, per-user and whole-bot
   daily message caps, input-length limit, one active plus bounded queued turn
   per user, a bounded global concurrency queue, and a durable `pending_updates`
