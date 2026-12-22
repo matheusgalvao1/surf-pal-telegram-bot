@@ -39,13 +39,37 @@ class Settings(BaseSettings):
     max_output_tokens: int = 8000
     #: Wall-clock ceiling for one reply, so a stuck tool call cannot hang a chat.
     request_timeout_seconds: float = 120.0
+    #: Updates accepted but not yet fully processed before /tg returns 503 so
+    #: Telegram retries instead of piling unlimited tasks into memory.
+    max_pending_updates: int = Field(default=50, ge=1)
+    #: Discard pending/completed inbox records older than this (0 disables).
+    inbox_retention_hours: int = Field(default=24, ge=0)
+    #: Maximum persisted delivery attempts per update before dropping it.
+    max_update_delivery_attempts: int = Field(default=5, ge=1)
     #: Messages of history sent to the model. Four messages per surf exchange,
-    #: so 100 is about 25 exchanges. Every reply pays for this.
-    context_window_messages: int = 100
+    #: so 40 is about 10 exchanges. Every reply pays for the whole window; 100
+    #: is ~35k tokens per reply, which is costly for open use.
+    context_window_messages: int = 40
     #: The model's real context limit, if you know it. Set this to the provider's
     #: figure (e.g. 128000) so overflow is handled before the API 400s. Unset
     #: leaves Strands guessing 200k, which is optimistic for many models.
     model_context_window: int | None = None
+
+    # --- Open-access limits and backpressure ----------------------------
+    #: Reject messages longer than this many characters. 0 disables the cap.
+    max_input_chars: int = Field(default=2000, ge=0)
+    #: Per-user model turns per UTC day. 0 disables the cap.
+    user_daily_messages: int = Field(default=25, ge=0)
+    #: Token bucket burst per user, refilled over user_burst_window_seconds.
+    user_burst_messages: int = Field(default=3, ge=0)
+    user_burst_window_seconds: float = Field(default=60.0, ge=0.0)
+    #: Whole-bot model turns per UTC day. 0 disables the cap.
+    global_daily_messages: int = Field(default=500, ge=0)
+    #: Concurrent agent turns and bounded waiting queue.
+    max_concurrent_turns: int = Field(default=8, ge=1)
+    max_queued_turns: int = Field(default=40, ge=0)
+    max_queued_per_user: int = Field(default=1, ge=0)
+    queue_timeout_seconds: float = Field(default=30.0, ge=0.0)
 
     # --- Delivery mode --------------------------------------------------
     #: Shared secret Telegram echoes back on every webhook call. Set it to switch
@@ -69,6 +93,10 @@ class Settings(BaseSettings):
     surf_pal_units: str = "metric"
     #: Optional contact appended to the OSM User-Agent, as their policy asks.
     surf_pal_contact_email: str | None = None
+    #: Local Open-Meteo quota units allowed per UTC day (0 disables). One HTTP
+    #: request with >10 variables or a multi-day span can reserve more than one
+    #: unit; leaves headroom below the free tier's 10,000/day allowance.
+    surf_pal_daily_call_budget: int = Field(default=9000, ge=0)
     #: Override the MCP server binary. Auto-detected from the venv when unset.
     surf_pal_mcp_command: str | None = None
 
@@ -199,6 +227,7 @@ class Settings(BaseSettings):
             "SURF_PAL_UNITS": self.surf_pal_units,
             "SURF_PAL_CACHE_DIR": str(self.snapshot_dir.resolve()),
             "SURF_PAL_SPOTS_FILE": str(self.spots_file.resolve()),
+            "SURF_PAL_DAILY_CALL_BUDGET": str(self.surf_pal_daily_call_budget),
         }
         if self.stormglass_api_key is not None:
             env["STORMGLASS_API_KEY"] = self.stormglass_api_key.get_secret_value()
