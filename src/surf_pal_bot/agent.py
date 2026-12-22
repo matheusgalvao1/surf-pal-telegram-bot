@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import shutil
 import sys
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from mcp import StdioServerParameters, stdio_client
 from strands import Agent, AgentSkills
@@ -22,6 +26,7 @@ from strands.tools.mcp import MCPClient
 from .config import Settings
 from .prompt import load_system_prompt
 from .retention import prune_sessions
+from .scoped_tools import PROFILE_ARGUMENT, ProfileScopedTool
 from .skill import build_reference_tool
 from .users import LimitDecision, UserStore
 
@@ -58,6 +63,339 @@ def resolve_mcp_command(settings: Settings) -> tuple[str, list[str]]:
     if local.is_file():
         return str(local), []
     return "uvx", ["surf-pal"]
+
+
+LEGACY_MIGRATION_MARKER = ".legacy-spots-migrated"
+
+
+def _atomic_text_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    tmp = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_spots_document(
+    path: Path,
+) -> tuple[str, dict[str, Any], dict[str, dict[str, Any]]] | None:
+    """Read a surf-pal spots JSON document and its entries mapping."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+        document = json.loads(raw)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    if "spots" in document:
+        raw_entries = document.get("spots")
+        if not isinstance(raw_entries, dict):
+            return None
+        entries = raw_entries
+    else:
+        entries = {key: value for key, value in document.items() if isinstance(value, dict)}
+    if not all(isinstance(key, str) and isinstance(value, dict) for key, value in entries.items()):
+        return None
+    return raw, document, entries
+
+
+def _load_with_surf_pal(path: Path) -> dict[str, Any] | None:
+    """Validate a spots document with the real surf-pal loader."""
+    try:
+        from surf_pal.config import load_spots
+
+        return load_spots(path)
+    except Exception:
+        return None
+
+
+def _loader_tokens(loaded: dict[str, Any]) -> dict[str, Any]:
+    """The real loader's exact key/alias token mapping (never stripped/names)."""
+    return {str(token).lower(): spot for token, spot in loaded.items()}
+
+
+def _display_name_conflicts(
+    documents: list[tuple[dict[str, dict[str, Any]], dict[str, Any]]],
+) -> list[str]:
+    """Reject names/keys/aliases that resolve ambiguously across documents."""
+    seen: dict[str, Any] = {}
+    conflicts: set[str] = set()
+    for entries, loaded in documents:
+        for key, raw in entries.items():
+            spot = loaded.get(key.lower())
+            if spot is None:
+                continue
+            tokens: set[str] = {key.lower(), key.strip().lower()}
+            name = str(raw.get("name") or key)
+            tokens.add(name.lower())
+            tokens.add(name.strip().lower())
+            aliases = raw.get("aliases") or []
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    alias_text = str(alias)
+                    tokens.add(alias_text.lower())
+                    tokens.add(alias_text.strip().lower())
+            tokens.discard("")
+            for token in tokens:
+                existing = seen.get(token)
+                if existing is not None and existing != spot:
+                    conflicts.add(token)
+                seen[token] = spot
+    return sorted(conflicts)
+
+
+def _write_validated_spots(
+    target: Path,
+    raw: str,
+    expected_tokens: dict[str, Any],
+    expected_entries: dict[str, dict[str, Any]],
+) -> bool:
+    """Atomically install a spots document only after surf-pal accepts it."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".migrate-", suffix=".json")
+    tmp = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        loaded = _load_with_surf_pal(tmp)
+        if loaded is None:
+            logger.error("candidate spots document was rejected by the surf-pal loader")
+            return False
+        tokens = _loader_tokens(loaded)
+        for token, expected in expected_tokens.items():
+            if tokens.get(token) != expected:
+                logger.error(
+                    "candidate spots document does not resolve %r as expected",
+                    token,
+                )
+                return False
+        candidate_doc = _read_spots_document(tmp)
+        if candidate_doc is None:
+            logger.error("candidate spots document could not be parsed back")
+            return False
+        candidate_entries = candidate_doc[2]
+        for key, expected in expected_entries.items():
+            if candidate_entries.get(key) != expected:
+                logger.error("candidate spots document lost entry %r", key)
+                return False
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        logger.exception("could not install validated spots document %s", target)
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def migrate_legacy_spots(settings: Settings) -> bool:
+    """Atomically merge the legacy global spots file into one explicit owner.
+
+    The owner must be configured as TELEGRAM_LEGACY_SPOTS_OWNER_ID; admins are
+    never guessed. Existing profile spots are merged with normalized key/name/
+    alias conflict checks and validated with the real surf-pal loader before the
+    source is retired. A durable marker prevents deleted profiles from being
+    resurrected on a later cold start.
+    """
+    legacy = settings.spots_file
+    retired = legacy.with_name(legacy.name + ".migrated")
+    marker = settings.profiles_dir / LEGACY_MIGRATION_MARKER
+    if marker.exists():
+        for leftover in (legacy, retired):
+            if leftover.exists() or leftover.is_symlink():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    logger.exception("could not finish retiring legacy spots %s", leftover)
+        return False
+    if not legacy.is_file():
+        return False
+    owner_id = settings.telegram_legacy_spots_owner_id
+    if owner_id is None or owner_id <= 0:
+        logger.warning(
+            "legacy spots file %s exists but TELEGRAM_LEGACY_SPOTS_OWNER_ID is not "
+            "configured; not migrating",
+            legacy,
+        )
+        return False
+    legacy_doc = _read_spots_document(legacy)
+    legacy_loaded = _load_with_surf_pal(legacy) if legacy_doc is not None else None
+    if legacy_doc is None or legacy_loaded is None:
+        logger.error("legacy spots file %s is not a valid spots document; not migrating", legacy)
+        return False
+    legacy_raw, legacy_json, legacy_entries = legacy_doc
+    legacy_tokens = _loader_tokens(legacy_loaded)
+    target = settings.profiles_dir / str(owner_id) / "spots.json"
+
+    expected_tokens = dict(legacy_tokens)
+    expected_entries = dict(legacy_entries)
+    if target.exists():
+        target_doc = _read_spots_document(target)
+        if target_doc is None:
+            # Corrupt/partial JSON: replace with the validated legacy document.
+            if not _write_validated_spots(target, legacy_raw, expected_tokens, expected_entries):
+                return False
+        else:
+            target_loaded = _load_with_surf_pal(target)
+            if target_loaded is None:
+                logger.error(
+                    "profile spots file %s is not valid for surf-pal; keeping legacy source",
+                    target,
+                )
+                return False
+            target_raw, target_json, target_entries = target_doc
+            target_tokens = _loader_tokens(target_loaded)
+            conflicts = {
+                token
+                for token in set(legacy_tokens) & set(target_tokens)
+                if legacy_tokens[token] != target_tokens[token]
+            }
+            conflicts.update(
+                key
+                for key in set(legacy_entries) & set(target_entries)
+                if legacy_entries[key] != target_entries[key]
+            )
+            if conflicts:
+                logger.error(
+                    "legacy spots migration stopped: conflicting keys/aliases %s exist "
+                    "in profile user_id=%s or legacy source; resolve manually",
+                    ", ".join(sorted(conflicts)),
+                    owner_id,
+                )
+                return False
+            name_conflicts = _display_name_conflicts(
+                [(target_entries, target_loaded), (legacy_entries, legacy_loaded)]
+            )
+            if name_conflicts:
+                logger.error(
+                    "legacy spots migration stopped: ambiguous display names %s; resolve manually",
+                    ", ".join(name_conflicts),
+                )
+                return False
+            expected_tokens = {**target_tokens, **legacy_tokens}
+            expected_entries = {**target_entries, **legacy_entries}
+            merged_entries = {**target_entries, **legacy_entries}
+            merged = dict(target_json)
+            merged["spots"] = merged_entries
+            default = target_json.get("default")
+            if not isinstance(default, str) or not default.strip():
+                legacy_default = legacy_json.get("default")
+                if isinstance(legacy_default, str) and legacy_default.strip():
+                    merged["default"] = legacy_default
+            merged_raw = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+            if (
+                merged_entries != target_entries or merged_raw != target_raw
+            ) and not _write_validated_spots(target, merged_raw, expected_tokens, expected_entries):
+                return False
+    else:
+        name_conflicts = _display_name_conflicts([(legacy_entries, legacy_loaded)])
+        if name_conflicts:
+            logger.error(
+                "legacy spots migration stopped: ambiguous display names %s",
+                ", ".join(name_conflicts),
+            )
+            return False
+        if not _write_validated_spots(target, legacy_raw, expected_tokens, expected_entries):
+            return False
+
+    verified_loaded = _load_with_surf_pal(target)
+    verified_doc = _read_spots_document(target)
+    if verified_loaded is None or verified_doc is None:
+        logger.error("installed profile spots file %s is unreadable; keeping source", target)
+        return False
+    verified_tokens = _loader_tokens(verified_loaded)
+    missing = sorted(
+        token for token, spot in expected_tokens.items() if verified_tokens.get(token) != spot
+    )
+    verified_entries = verified_doc[2]
+    missing.extend(
+        key for key, value in expected_entries.items() if verified_entries.get(key) != value
+    )
+    if missing:
+        logger.error(
+            "legacy spots migration verification failed for %s; keeping source",
+            ", ".join(sorted(set(missing))),
+        )
+        return False
+
+    try:
+        marker_payload = json.dumps(
+            {
+                "owner_id": owner_id,
+                "source": str(legacy),
+                "migrated_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        _atomic_text_write(marker, marker_payload)
+        legacy.unlink(missing_ok=True)
+        if retired.exists() or retired.is_symlink():
+            retired.unlink()
+    except OSError:
+        logger.exception("could not retire legacy spots after migration")
+        return False
+    logger.info("migrated legacy spots file to profile user_id=%s", owner_id)
+    return True
+
+
+def _profile_capable_tools(tools: list[Any]) -> None:
+    """Fail closed unless every MCP tool advertises the profile_id argument."""
+    missing = []
+    for tool in tools:
+        spec = getattr(tool, "tool_spec", {}) or {}
+        schema = spec.get("inputSchema") if isinstance(spec, dict) else None
+        json_schema = schema.get("json") if isinstance(schema, dict) else None
+        properties = json_schema.get("properties") if isinstance(json_schema, dict) else None
+        if not isinstance(properties, dict) or PROFILE_ARGUMENT not in properties:
+            missing.append(getattr(tool, "tool_name", "?"))
+    if missing:
+        raise RuntimeError(
+            "Installed surf-pal MCP tools do not support profile_id "
+            f"({', '.join(sorted(missing))}); upgrade to surf-pal>=0.3.0. "
+            "Refusing to start with shared spot storage."
+        )
+
+
+def _smoke_check_profile_storage(client: MCPClient, settings: Settings) -> None:
+    """Confirm list_spots resolves the injected id to a scoped profile file."""
+    smoke_id = "0"
+    result = client.call_tool_sync(
+        tool_use_id="startup-profile-check",
+        name="list_spots",
+        arguments={PROFILE_ARGUMENT: smoke_id},
+    )
+    if getattr(result, "isError", False):
+        raise RuntimeError("surf-pal list_spots profile smoke check failed")
+    content = result.get("content", []) if isinstance(result, dict) else []
+    text = "".join(
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    )
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("surf-pal list_spots returned an unreadable smoke result") from exc
+    expected = settings.profiles_dir / smoke_id / "spots.json"
+    file_path = payload.get("file") if isinstance(payload, dict) else None
+    try:
+        actual = Path(str(file_path)).resolve()
+    except (OSError, ValueError):
+        actual = None
+    if actual != expected.resolve():
+        raise RuntimeError(
+            "surf-pal ignored profile_id during startup smoke check "
+            f"(expected {expected}, got {file_path}); refusing to start."
+        )
 
 
 class AgentRuntime:
@@ -120,8 +458,9 @@ class AgentRuntime:
         self.settings.sessions_dir.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(self.settings.sessions_dir, 0o700)
-        if not self.settings.spots_file.exists():
-            self.settings.spots_file.write_text('{"spots": {}}\n', encoding="utf-8")
+        self.settings.profiles_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.settings.profiles_dir, 0o700)
         prune_sessions(self.settings.sessions_dir, self.settings.session_max_age_days)
         self.reconcile_reset_trash()
 
@@ -139,9 +478,19 @@ class AgentRuntime:
         )
         client = MCPClient(lambda: stdio_client(params), startup_timeout=60, auto_reconnect=True)
         client.start()
+        try:
+            tools = list(client.list_tools_sync())
+            _profile_capable_tools(tools)
+            _smoke_check_profile_storage(client, self.settings)
+        except Exception:
+            client.stop(None, None, None)
+            raise
         self._client = client
-        self._tools = list(client.list_tools_sync())
-        logger.info("MCP tools ready: %d", len(self._tools))
+        self._tools = tools
+        logger.info("MCP tools ready: %d (profile storage verified)", len(self._tools))
+        # Only touch legacy live data after the scoped MCP stack is verified, so
+        # a failed startup/rollback never loses the old spots file.
+        migrate_legacy_spots(self.settings)
 
     def stop(self) -> None:
         if self._client is not None:
@@ -158,9 +507,10 @@ class AgentRuntime:
     # -- agent ---------------------------------------------------------
 
     def build_agent(self, user_id: int) -> Agent:
+        scoped_tools = [ProfileScopedTool(tool, user_id) for tool in self._tools]
         return Agent(
             model=self._model,
-            tools=[*self._tools, self._reference_tool],
+            tools=[*scoped_tools, self._reference_tool],
             system_prompt=self._system_prompt,
             plugins=[AgentSkills(skills=str(self.settings.skills_dir.resolve()))],
             session_manager=FileSessionManager(
@@ -344,10 +694,12 @@ class AgentRuntime:
         self._clear_session(uid)
         profile_dir = self.settings.profiles_dir / str(uid)
         self._remove_path(profile_dir)
-        authorized = self.settings.admins | self.settings.allowlist
-        if authorized == {uid}:
-            # Standalone single-owner artifact still stores spots in the legacy file.
+        if self.settings.telegram_legacy_spots_owner_id == uid:
             self._remove_path(self.settings.spots_file)
+            retired = self.settings.spots_file.with_name(
+                self.settings.spots_file.name + ".migrated"
+            )
+            self._remove_path(retired)
         self._remove_path(self.settings.data_dir / "reset-trash" / str(uid))
 
     def reset(self, user_id: int) -> None:

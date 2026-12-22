@@ -695,24 +695,6 @@ def resolve_webhook_url(settings: Settings) -> str | None:
     return f"{base}{WEBHOOK_PATH}"
 
 
-def ensure_open_access_supported(settings: Settings) -> None:
-    """Refuse multi-user startup while spots still share one legacy file."""
-    if settings.telegram_access_mode == "open":
-        raise SystemExit(
-            "Refusing open access: this revision still uses the shared single-user "
-            "spots file. Deploy the profile-scoped bot build or set "
-            "TELEGRAM_ACCESS_MODE=allowlist."
-        )
-    authorized = settings.admins | settings.allowlist
-    if len(authorized) > 1:
-        raise SystemExit(
-            "Refusing allowlist mode with multiple authorized users: this revision "
-            "still shares one spots file. Authorize only one account (set the same "
-            "allowlist id as owner or only one admin), or deploy the profile-scoped "
-            "bot build."
-        )
-
-
 MAINTENANCE_INTERVAL_SECONDS = 12 * 3600
 
 
@@ -776,8 +758,8 @@ async def run(settings: Settings) -> None:
         faulthandler.cancel_dump_traceback_later()
         logger.info("boot complete in %.1fs", time.monotonic() - started)
 
-    ensure_open_access_supported(settings)
-
+    # Open access is safe here only because AgentRuntime.start() verifies that
+    # the installed surf-pal supports profile-scoped storage before serving.
     if (
         settings.telegram_access_mode == "allowlist"
         and not settings.allowlist

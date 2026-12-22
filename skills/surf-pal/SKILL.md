@@ -101,24 +101,34 @@ question about the same break is free:
 - A `surf_forecast` call is free when a snapshot less than 3 hours old covers the
   window. Asking for another day, a tighter window or an hourly interval is local
   slicing, not a new request.
-- `refresh=true` spends a request (2 calls on Open-Meteo). Use it only when the
-  user asks for the newest run, and confirm the budget first.
+- Unless the host disabled it with `SURF_PAL_ALLOW_REFRESH=0`, `refresh=true`
+  spends a request (2 calls on Open-Meteo); use it only when the user asks for the
+  newest run and confirm the budget first. When disabled, it is ignored and
+  behaves as a normal cache lookup.
 - A cached answer may report `quota: null` because the `quota` block comes from
   the API response, and a cache hit made none. On Open-Meteo it is always `null`.
   Call `check_api_key` when you need the real number; it is free.
-- `tide_extremes`, `tide_sea_level`, `astronomy`, `get_elevation` and
-  `fetch_point_data` cost one request each, however recent the forecast snapshot
-  is (Open-Meteo does not support `fetch_point_data` or `find_tide_stations`).
+- `tide_extremes`, `tide_sea_level` and `astronomy` are cached on disk (fresh for
+  3 h, 3 h and 24 h respectively; stale fallback up to 48 h or 7 days). A repeat
+  call inside those windows costs no request. `get_elevation` is uncached and
+  costs one; `fetch_point_data` costs one and is Stormglass-only.
 - If `quota.remaining` is 0 on Stormglass, work from the snapshot, mention the
-  00:00 UTC reset, and never retry in a loop. Open-Meteo is rate-limited rather
-  than quota-exhausted: on a 429 wait and retry.
+  00:00 UTC reset, and never retry in a loop. On Open-Meteo a 429 is rate limiting:
+  the client retries with bounded backoff, honors `Retry-After`, then cools down
+  and uses stale cache; do not retry in a hot loop either. A host-configured
+  `SURF_PAL_DAILY_CALL_BUDGET` exhaustion means cached results still work but
+  upstream calls wait for the 00:00 UTC reset.
 
 ## Pitfalls
 
 - A place name can match a neighbourhood or a street. Prefer the beach candidate,
   and if both appear, show the user the difference instead of choosing silently.
-- "Today" and "tomorrow" are read in the server's timezone. If the user is
-  elsewhere, pass `timezone` explicitly.
+- "Today" and "tomorrow" are read in the resolved spot timezone (offline land
+  lookup from its coordinates; open water falls back to `SURF_PAL_TIMEZONE`). If
+  the user is elsewhere, pass `timezone` explicitly.
+- Relative hours/minutes add in UTC, while days/weeks follow local calendar days
+  across DST. A naive local time in a DST gap or overlap is rejected: ask for an
+  explicit UTC offset or `Z` instead of guessing.
 - Do not rebuild the forecast from `fetch_point_data`; it is for extra parameters,
   not a second opinion on waves.
 - Do not call `surf_forecast` repeatedly looking for a better answer. Within three

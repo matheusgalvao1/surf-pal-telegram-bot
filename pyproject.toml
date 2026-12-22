@@ -9,7 +9,7 @@ dependencies = [
     "aiohttp>=3.10",
     "pydantic-settings>=2.16.4",
     "strands-agents[openai]>=1.69.0",
-    "surf-pal>=0.2.0",
+    "surf-pal>=0.3.0",
 ]
 
 [dependency-groups]

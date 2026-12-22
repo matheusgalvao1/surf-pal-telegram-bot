@@ -110,30 +110,6 @@ async def test_delete_user_data_removes_session_and_profile_but_keeps_cache(tmp_
 
 
 @pytest.mark.asyncio
-async def test_standalone_delete_removes_legacy_spots_for_only_authorized_user(
-    tmp_path: Path,
-) -> None:
-    settings = Settings(
-        _env_file=None,
-        telegram_bot_token="1:abc",
-        telegram_access_mode="allowlist",
-        telegram_allowed_user_ids="5",
-        openrouter_api_key="sk-or-x",
-        stormglass_api_key="sg-x",
-        data_dir=tmp_path / "data",
-        skills_dir=SKILLS,
-        prompt_file=PROMPT,
-    )
-    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
-    settings.spots_file.write_text('{"spots": {"x": {}}}', encoding="utf-8")
-    runtime = AgentRuntime(settings)
-
-    await runtime.delete_user_data(5)
-
-    assert not settings.spots_file.exists()
-
-
-@pytest.mark.asyncio
 async def test_turn_is_rejected_when_global_queue_is_full(tmp_path: Path) -> None:
     from surf_pal_bot.agent import BusyError
 
@@ -249,3 +225,321 @@ async def test_cancellation_during_usage_write_does_not_double_count(tmp_path: P
     with pytest.raises(asyncio.CancelledError):
         await task
     assert store.calls == 1
+
+
+def test_migrate_legacy_spots_copies_once_to_the_explicit_owner_profile(
+    tmp_path: Path,
+) -> None:
+    from surf_pal_bot.agent import LEGACY_MIGRATION_MARKER, migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"mariscal": {"name": "Mariscal", "lat": -27.1, "lng": -48.4}}}',
+        encoding="utf-8",
+    )
+
+    assert migrate_legacy_spots(settings) is True
+    target = settings.profiles_dir / "77" / "spots.json"
+    assert '"mariscal"' in target.read_text(encoding="utf-8")
+    assert not settings.spots_file.exists()
+    assert not settings.spots_file.with_name("spots.json.migrated").exists()
+    assert (settings.profiles_dir / LEGACY_MIGRATION_MARKER).is_file()
+
+    # Even if /delete removes the profile later, a cold start must not restore it.
+    target.unlink()
+    assert migrate_legacy_spots(settings) is False
+    assert not target.exists()
+
+
+def test_migration_retirement_cleanup_resumes_after_failed_unlink(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import LEGACY_MIGRATION_MARKER, migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.profiles_dir.mkdir(parents=True)
+    (settings.profiles_dir / LEGACY_MIGRATION_MARKER).write_text("{}", encoding="utf-8")
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text('{"spots": {"old": {}}}', encoding="utf-8")
+    retired = settings.spots_file.with_name("spots.json.migrated")
+    retired.write_text('{"spots": {"older": {}}}', encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert not settings.spots_file.exists()
+    assert not retired.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_legacy_migrated_data_without_resurrection(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"mariscal": {"name": "Mariscal", "lat": -27.1, "lng": -48.4}}}',
+        encoding="utf-8",
+    )
+    migrate_legacy_spots(settings)
+    runtime = AgentRuntime(settings)
+
+    await runtime.delete_user_data(77)
+
+    assert not (settings.profiles_dir / "77" / "spots.json").exists()
+    assert not settings.spots_file.exists()
+    assert migrate_legacy_spots(settings) is False
+    assert not (settings.profiles_dir / "77" / "spots.json").exists()
+
+
+def test_migrate_legacy_spots_needs_an_explicit_owner_not_an_admin(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_admin_user_ids = [77]
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text('{"spots": {}}', encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert not settings.profiles_dir.exists()
+    assert settings.spots_file.exists()
+
+
+def test_migrate_legacy_spots_replaces_a_corrupt_partial_target(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"fresh": {"name": "Fresh", "lat": -27.1, "lng": -48.4}}}', encoding="utf-8"
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"spots": ', encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is True
+    assert '"fresh"' in target.read_text(encoding="utf-8")
+
+
+class _FakeMCPTool:
+    def __init__(self, *, supported: bool) -> None:
+        self.tool_name = "list_spots"
+        properties = {"profile_id": {"type": "string"}} if supported else {}
+        self.tool_spec = {
+            "name": "list_spots",
+            "inputSchema": {"json": {"type": "object", "properties": properties}},
+        }
+
+
+class _FakeMCPClient:
+    supported = True
+    tools = [_FakeMCPTool(supported=True)]
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.stopped = False
+
+    def start(self) -> None:
+        pass
+
+    def list_tools_sync(self):
+        return list(self.tools)
+
+    smoke_file: str = ""
+
+    def call_tool_sync(self, **kwargs):
+        import json
+
+        return {"content": [{"type": "text", "text": json.dumps({"file": self.smoke_file})}]}
+
+    def stop(self, *args) -> None:
+        self.stopped = True
+
+
+def test_failed_mcp_startup_leaves_legacy_spots_untouched(tmp_path: Path, monkeypatch) -> None:
+    import surf_pal_bot.agent as agent_module
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text('{"spots": {"keep": {}}}', encoding="utf-8")
+
+    class BrokenClient(_FakeMCPClient):
+        tools = [_FakeMCPTool(supported=False)]
+
+    client = BrokenClient()
+    monkeypatch.setattr(agent_module, "MCPClient", lambda *a, **k: client)
+
+    with pytest.raises(RuntimeError, match="profile_id"):
+        AgentRuntime(settings).start()
+
+    assert client.stopped is True
+    assert settings.spots_file.exists()
+    assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()
+    assert not (settings.profiles_dir / "77" / "spots.json").exists()
+
+
+def test_successful_mcp_startup_then_migrates_legacy_spots(tmp_path: Path, monkeypatch) -> None:
+    import surf_pal_bot.agent as agent_module
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"moved": {"name": "Moved", "lat": -27.1, "lng": -48.4}}}', encoding="utf-8"
+    )
+
+    client = _FakeMCPClient()
+    client.smoke_file = str(settings.profiles_dir / "0" / "spots.json")
+    monkeypatch.setattr(agent_module, "MCPClient", lambda *a, **k: client)
+
+    runtime = AgentRuntime(settings)
+    runtime.start()
+    try:
+        assert (settings.profiles_dir / "77" / "spots.json").is_file()
+        assert (settings.profiles_dir / ".legacy-spots-migrated").is_file()
+        assert not settings.spots_file.exists()
+    finally:
+        runtime.stop()
+
+
+def test_migration_merges_distinct_profile_and_legacy_spots(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"legacy": {"name": "Legacy", "lat": -27.1, "lng": -48.4}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        '{"spots": {"existing": {"name": "Existing", "lat": -27.2, "lng": -48.5}}, '
+        '"default": "existing"}',
+        encoding="utf-8",
+    )
+
+    assert migrate_legacy_spots(settings) is True
+    document = __import__("json").loads(target.read_text(encoding="utf-8"))
+    assert sorted(document["spots"]) == ["existing", "legacy"]
+    assert document["default"] == "existing"
+    assert not settings.spots_file.exists()
+
+
+def test_migration_stops_on_conflicting_key_without_deleting_source(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import LEGACY_MIGRATION_MARKER, migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"same": {"name": "Old", "lat": -27.1, "lng": -48.4}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = '{"spots": {"same": {"name": "New", "lat": -27.9, "lng": -48.9}}}'
+    target.write_text(original, encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert target.read_text(encoding="utf-8") == original
+    assert not (settings.profiles_dir / LEGACY_MIGRATION_MARKER).exists()
+
+
+def test_migration_rejects_invalid_legacy_spots_document(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text('{"spots": {"bad": {"name": "No coords"}}}', encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert not (settings.profiles_dir / "77" / "spots.json").exists()
+
+
+def test_migration_rejects_legacy_field_surf_pal_loader_rejects(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"bad": {"name": "Bad", "lat": -27.1, "lng": -48.4, "bogus": 1}}}',
+        encoding="utf-8",
+    )
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert not (settings.profiles_dir / "77" / "spots.json").exists()
+
+
+def test_migration_stops_when_legacy_alias_shadows_profile_spot(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"legacy": {"name": "Legacy", "lat": -27.1, "lng": -48.4, '
+        '"aliases": ["target"]}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        '{"spots": {"target": {"name": "Target", "lat": -27.2, "lng": -48.5}}}',
+        encoding="utf-8",
+    )
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert '"target"' in target.read_text(encoding="utf-8")
+    assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()
+
+
+def test_migration_rejects_legacy_display_name_shadowing_profile_key(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"legacy": {"name": "reef", "lat": -27.2, "lng": -48.5}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = '{"spots": {"reef": {"name": "Reef A", "lat": -27.1, "lng": -48.4}}}'
+    target.write_text(original, encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert target.read_text(encoding="utf-8") == original
+    assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()
+
+
+def test_migration_rejects_whitespace_alias_shadowing_profile_key(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import migrate_legacy_spots
+
+    settings = _settings(tmp_path)
+    settings.telegram_legacy_spots_owner_id = 77
+    settings.spots_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.spots_file.write_text(
+        '{"spots": {"legacy": {"name": "Legacy", "lat": -27.2, "lng": -48.5, '
+        '"aliases": [" reef "]}}}',
+        encoding="utf-8",
+    )
+    target = settings.profiles_dir / "77" / "spots.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = '{"spots": {"reef": {"name": "Reef A", "lat": -27.1, "lng": -48.4}}}'
+    target.write_text(original, encoding="utf-8")
+
+    assert migrate_legacy_spots(settings) is False
+    assert settings.spots_file.exists()
+    assert target.read_text(encoding="utf-8") == original
+    assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()

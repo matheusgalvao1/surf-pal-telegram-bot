@@ -30,12 +30,14 @@ uv run surf-pal-bot
 | `STORMGLASS_API_KEY` | only for Stormglass | <https://stormglass.io> (free tier) |
 | `SURF_PAL_UNITS` | optional; Telegram default `metric` | `metric`, `imperial` or `surf` |
 | `SURF_PAL_CONTACT_EMAIL` | recommended for OSM | contact address appended to the geocoder User-Agent |
+| `SURF_PAL_DAILY_CALL_BUDGET` | optional; default `9000` quota units | daily local Open-Meteo reservation cap; `0` disables |
 
 `MODEL_ID` is any slug from <https://openrouter.ai/models>. With
 `SURF_PAL_PROVIDER=openmeteo`, no forecast API key is needed; Surf Pal uses
-Open-Meteo's keyless 10,000 calls/day tier with a 7-day horizon. Telegram
-replies default to metric units (m, m/s, °C) and derive each break's local
-timezone from its coordinates, falling back to `SURF_PAL_TIMEZONE`.
+Open-Meteo's keyless 10,000 quota units/day tier with a 7-day horizon, with
+local reservations capped by `SURF_PAL_DAILY_CALL_BUDGET` (default 9000).
+Telegram replies default to metric units (m, m/s, °C) and derive each break's
+local timezone from its coordinates, falling back to `SURF_PAL_TIMEZONE`.
 
 ## Deploy
 
@@ -131,10 +133,14 @@ Telegram ──webhook──▶ Fly proxy ──▶ aiohttp ──▶ aiogram �
   bathymetry.
 
 Surf Pal caches each spot snapshot for 3 hours (with a 48-hour stale fallback),
-so repeat questions about the same break are free. Forecast data comes from the
-selected provider (Open-Meteo data is CC BY 4.0); place lookups use
-OpenStreetMap/Nominatim. Open access is per-user at the bot layer; per-user
-spot profiles and stricter usage caps are being added for scale.
+so repeat questions about the same break are free. Saved spots and default
+breaks are scoped per Telegram user under `/data/profiles/<user_id>/spots.json`;
+the bot injects the authenticated user id and never lets the model choose a
+profile. Legacy `/data/spots.json` is merged atomically once into the explicit
+`TELEGRAM_LEGACY_SPOTS_OWNER_ID` profile (conflicting keys stop the migration
+rather than overwrite), then removed after verification; a durable marker
+prevents deleted spots from being restored. Forecast data comes from the selected provider
+(Open-Meteo data is CC BY 4.0); place lookups use OpenStreetMap/Nominatim.
 
 ## Development
 

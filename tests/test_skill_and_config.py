@@ -215,3 +215,13 @@ def test_open_use_defaults_cap_history_and_turns() -> None:
     assert settings.max_update_delivery_attempts == 5
     assert settings.surf_pal_daily_call_budget == 9000
     assert settings.mcp_env()["SURF_PAL_DAILY_CALL_BUDGET"] == "9000"
+
+
+def test_mcp_env_forwards_profiles_and_disables_refresh_by_default(tmp_path) -> None:
+    settings = _base_settings(data_dir=tmp_path / "data")
+    env = settings.mcp_env()
+    assert env["SURF_PAL_PROFILES_DIR"].endswith("/profiles")
+    assert env["SURF_PAL_ALLOW_REFRESH"] == "0"
+
+    enabled = _base_settings(surf_pal_allow_refresh=True)
+    assert enabled.mcp_env()["SURF_PAL_ALLOW_REFRESH"] == "1"
