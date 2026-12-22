@@ -24,7 +24,7 @@ from strands.session import FileSessionManager
 from strands.tools.mcp import MCPClient
 
 from .config import Settings
-from .prompt import load_system_prompt
+from .prompt import current_time_context, load_system_prompt
 from .retention import prune_sessions
 from .scoped_tools import PROFILE_ARGUMENT, ProfileScopedTool
 from .skill import build_reference_tool
@@ -511,7 +511,9 @@ class AgentRuntime:
         return Agent(
             model=self._model,
             tools=[*scoped_tools, self._reference_tool],
-            system_prompt=self._system_prompt,
+            system_prompt=(
+                f"{self._system_prompt}\n\n{current_time_context(self.settings.surf_pal_timezone)}"
+            ),
             plugins=[AgentSkills(skills=str(self.settings.skills_dir.resolve()))],
             session_manager=FileSessionManager(
                 session_id=f"tg-{user_id}",
