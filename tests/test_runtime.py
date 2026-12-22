@@ -545,3 +545,38 @@ def test_migration_rejects_whitespace_alias_shadowing_profile_key(tmp_path: Path
     assert settings.spots_file.exists()
     assert target.read_text(encoding="utf-8") == original
     assert not (settings.profiles_dir / ".legacy-spots-migrated").exists()
+
+
+def test_default_spot_timezone_uses_profile_default_spot(tmp_path: Path) -> None:
+    from surf_pal_bot.agent import default_spot_timezone
+
+    settings = _settings(tmp_path)
+    profile = settings.profiles_dir / "7"
+    profile.mkdir(parents=True)
+    (profile / "spots.json").write_text(
+        '{"spots": {"lisbon": {"name": "Lisbon", "lat": 38.7223, "lng": -9.1393}, '
+        '"other": {"name": "Other", "lat": -27.1, "lng": -48.4}}, '
+        '"default": "lisbon"}',
+        encoding="utf-8",
+    )
+
+    assert default_spot_timezone(settings, 7) == "Europe/Lisbon"
+    assert default_spot_timezone(settings, 8) is None
+
+
+def test_agent_clock_uses_default_spot_timezone_when_saved(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    profile = settings.profiles_dir / "7"
+    profile.mkdir(parents=True)
+    (profile / "spots.json").write_text(
+        '{"spots": {"lisbon": {"name": "Lisbon", "lat": 38.7223, "lng": -9.1393}}, '
+        '"default": "lisbon"}',
+        encoding="utf-8",
+    )
+    runtime = AgentRuntime(settings)
+
+    prompt = runtime.build_agent(7).system_prompt or ""
+    fallback_prompt = runtime.build_agent(8).system_prompt or ""
+
+    assert "Local (Europe/Lisbon)" in prompt
+    assert "Local (America/Sao_Paulo)" in fallback_prompt

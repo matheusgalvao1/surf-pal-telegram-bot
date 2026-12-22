@@ -22,6 +22,7 @@ from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models.openai import OpenAIModel
 from strands.session import FileSessionManager
 from strands.tools.mcp import MCPClient
+from surf_pal.timeutil import timezone_for_coords
 
 from .config import Settings
 from .prompt import current_time_context, load_system_prompt
@@ -398,6 +399,41 @@ def _smoke_check_profile_storage(client: MCPClient, settings: Settings) -> None:
         )
 
 
+def default_spot_timezone(settings: Settings, user_id: int) -> str | None:
+    """Resolve the IANA timezone of this user's default saved spot, if any."""
+    path = settings.profiles_dir / str(int(user_id)) / "spots.json"
+    if not path.is_file():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    entries = document.get("spots")
+    if not isinstance(entries, dict):
+        entries = {key: value for key, value in document.items() if isinstance(value, dict)}
+    if not entries:
+        return None
+    by_key = {str(key).strip().lower(): value for key, value in entries.items()}
+    default = document.get("default")
+    key = str(default).strip().lower() if isinstance(default, str) else ""
+    if key not in by_key:
+        if len(by_key) != 1:
+            return None
+        key = next(iter(by_key))
+    spot = by_key.get(key)
+    if not isinstance(spot, dict):
+        return None
+    try:
+        lat = float(spot["lat"])
+        lng = float(spot["lng"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    timezone = timezone_for_coords(lat, lng)
+    return timezone.key if timezone is not None else None
+
+
 class AgentRuntime:
     """Owns the long-lived MCP connection and builds a short-lived agent per message.
 
@@ -508,12 +544,13 @@ class AgentRuntime:
 
     def build_agent(self, user_id: int) -> Agent:
         scoped_tools = [ProfileScopedTool(tool, user_id) for tool in self._tools]
+        user_timezone = (
+            default_spot_timezone(self.settings, user_id) or self.settings.surf_pal_timezone
+        )
         return Agent(
             model=self._model,
             tools=[*scoped_tools, self._reference_tool],
-            system_prompt=(
-                f"{self._system_prompt}\n\n{current_time_context(self.settings.surf_pal_timezone)}"
-            ),
+            system_prompt=(f"{self._system_prompt}\n\n{current_time_context(user_timezone)}"),
             plugins=[AgentSkills(skills=str(self.settings.skills_dir.resolve()))],
             session_manager=FileSessionManager(
                 session_id=f"tg-{user_id}",
