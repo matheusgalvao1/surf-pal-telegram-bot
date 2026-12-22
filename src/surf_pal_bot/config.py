@@ -92,7 +92,6 @@ class Settings(BaseSettings):
     surf_pal_source: str = "all"
     #: Only required when surf_pal_provider is "stormglass".
     stormglass_api_key: SecretStr | None = None
-    surf_pal_timezone: str = "America/Sao_Paulo"
     surf_pal_units: str = "metric"
     #: Optional contact appended to the OSM User-Agent, as their policy asks.
     surf_pal_contact_email: str | None = None
@@ -230,7 +229,6 @@ class Settings(BaseSettings):
         env = {
             "SURF_PAL_PROVIDER": self.surf_pal_provider,
             "SURF_PAL_SOURCE": self.surf_pal_source,
-            "SURF_PAL_TIMEZONE": self.surf_pal_timezone,
             "SURF_PAL_UNITS": self.surf_pal_units,
             "SURF_PAL_CACHE_DIR": str(self.snapshot_dir.resolve()),
             "SURF_PAL_PROFILES_DIR": str(self.profiles_dir.resolve()),

@@ -183,6 +183,12 @@ def test_telegram_deployment_defaults_to_metric_units() -> None:
     assert settings.mcp_env()["SURF_PAL_UNITS"] == "metric"
 
 
+def test_no_global_default_timezone_is_configured_or_forwarded() -> None:
+    settings = _base_settings()
+    assert not hasattr(settings, "surf_pal_timezone")
+    assert "SURF_PAL_TIMEZONE" not in settings.mcp_env()
+
+
 def test_contact_email_is_optional_and_forwarded_to_mcp() -> None:
     without = _base_settings()
     assert "SURF_PAL_CONTACT_EMAIL" not in without.mcp_env()
