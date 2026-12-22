@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from aiogram.types import Update
+
+from surf_pal_bot.bot import (
+    DELETE_MESSAGE,
+    WELCOME,
+    PrivateChatMiddleware,
+    admit_user,
+    build_dispatcher,
+)
+from surf_pal_bot.config import Settings
+from surf_pal_bot.users import UserStore
+
+SKILLS = Path(__file__).resolve().parents[1] / "skills"
+PROMPT = Path(__file__).resolve().parents[1] / "prompt" / "system.md"
+
+
+class FakeBot:
+    id = 123
+
+    def __init__(self) -> None:
+        self.calls: list[Any] = []
+
+    async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+        self.calls.append(method)
+        return SimpleNamespace(message_id=1, chat=SimpleNamespace(id=1, type="private"))
+
+    @property
+    def texts(self) -> list[str]:
+        return [getattr(call, "text", "") for call in self.calls]
+
+
+class FakeRuntime:
+    def __init__(self) -> None:
+        self.answers: list[tuple[int, str]] = []
+        self.reset_calls: list[int] = []
+        self.delete_calls: list[int] = []
+
+    async def answer(self, user_id: int, text: str) -> str:
+        self.answers.append((user_id, text))
+        return "Sweet waves."
+
+    async def reset_user(self, user_id: int) -> None:
+        self.reset_calls.append(user_id)
+
+    async def delete_user_data(self, user_id: int) -> None:
+        self.delete_calls.append(user_id)
+
+
+def _settings(tmp_path: Path, **overrides: Any) -> Settings:
+    return Settings(
+        _env_file=None,
+        telegram_bot_token="1:abc",
+        openrouter_api_key="sk-or-x",
+        surf_pal_provider="openmeteo",
+        data_dir=tmp_path / "data",
+        skills_dir=SKILLS,
+        prompt_file=PROMPT,
+        **overrides,
+    )
+
+
+def _update(update_id: int, user_id: int, text: str = "hi", chat_type: str = "private") -> Update:
+    return Update.model_validate(
+        {
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1_700_000_000,
+                "chat": {"id": user_id, "type": chat_type},
+                "from": {"id": user_id, "is_bot": False, "first_name": "Surfer"},
+                "text": text,
+            },
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_open_access_auto_provisions_and_answers_any_private_user(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_access_mode="open")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 555, "how's the surf?"))
+
+    assert runtime.answers == [(555, "how's the surf?")]
+    assert store.stats()["users_total"] == 1
+    assert store.stats()["messages_today"] == 1
+    assert bot.texts == ["Sweet waves."]
+
+
+@pytest.mark.asyncio
+async def test_group_chat_messages_are_ignored(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 555, "hello group", chat_type="group"))
+
+    assert runtime.answers == []
+    assert bot.calls == []
+    assert store.stats()["users_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_start_and_whoami_are_open_and_create_profile(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 42, "/start"))
+    await dispatcher.feed_update(bot, _update(2, 42, "/whoami"))
+
+    assert WELCOME in bot.texts
+    assert any("42" in text for text in bot.texts)
+    assert runtime.answers == []
+    assert store.stats()["users_total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_allowlist_mode_rejects_other_users_even_on_commands(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        telegram_access_mode="allowlist",
+        telegram_allowed_user_ids="7",
+        telegram_admin_user_ids="99",
+    )
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 555, "/start"))
+    await dispatcher.feed_update(bot, _update(2, 555, "hello"))
+    await dispatcher.feed_update(bot, _update(3, 7, "allowed"))
+    await dispatcher.feed_update(bot, _update(4, 99, "admin"))
+
+    assert "private" in bot.texts[0].lower()
+    assert "555" in bot.texts[0]
+    assert runtime.answers == [(7, "allowed"), (99, "admin")]
+    assert store.get_user(555) is None
+
+
+@pytest.mark.asyncio
+async def test_blocked_user_is_rejected_without_model_turn(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    store.set_blocked(12, True)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 12, "hello"))
+
+    assert runtime.answers == []
+    assert bot.texts == ["This bot isn't available for your account."]
+
+
+@pytest.mark.asyncio
+async def test_delete_clears_runtime_data_and_marks_user(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 8, "/delete"))
+
+    assert runtime.delete_calls == [8]
+    record = store.get_user(8)
+    assert record is not None and record.deleted_at is not None
+    assert DELETE_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_admin_can_block_and_unblock_users(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_admin_user_ids="1")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 1, "/block 22"))
+    assert store.get_user(22).blocked  # type: ignore[union-attr]
+    await dispatcher.feed_update(bot, _update(2, 1, "/unblock 22"))
+    assert not store.get_user(22).blocked  # type: ignore[union-attr]
+    await dispatcher.feed_update(bot, _update(3, 2, "/stats"))
+    assert "Admin only." in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_admit_user_denies_allowlist_outsiders(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_access_mode="allowlist")
+    store = UserStore(settings.db_path)
+    sent: list[str] = []
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=123, username="x"),
+        chat=SimpleNamespace(type="private"),
+    )
+
+    async def answer(text: str, **kwargs: Any) -> None:
+        sent.append(text)
+
+    message.answer = answer  # type: ignore[attr-defined]
+    result = await admit_user(message, settings, store)  # type: ignore[arg-type]
+
+    assert result is None
+    assert sent and "123" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_private_chat_middleware_forwards_only_private_chats() -> None:
+    middleware = PrivateChatMiddleware()
+    seen: list[Any] = []
+
+    async def handler(event: Any, data: Any) -> str:
+        seen.append(event)
+        return "ok"
+
+    group = SimpleNamespace(chat=SimpleNamespace(id=1, type="group"))
+    private = SimpleNamespace(chat=SimpleNamespace(id=2, type="private"))
+
+    assert await middleware(handler, group, {}) is None
+    assert await middleware(handler, private, {}) == "ok"
+    assert seen == [private]
+
+
+@pytest.mark.asyncio
+async def test_delete_failure_is_reported_and_not_marked(tmp_path: Path) -> None:
+    class FailingRuntime(FakeRuntime):
+        async def delete_user_data(self, user_id: int) -> None:
+            raise OSError("disk full")
+
+    settings = _settings(tmp_path)
+    store = UserStore(settings.db_path)
+    dispatcher = build_dispatcher(settings, FailingRuntime(), store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 8, "/delete"))
+
+    assert "Couldn't delete" in bot.texts[-1]
+    assert store.get_user(8) is None
+
+
+@pytest.mark.asyncio
+async def test_blocked_user_can_still_delete_and_read_privacy(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, session_max_age_days=14, data_retention_days=45)
+    store = UserStore(settings.db_path)
+    store.set_blocked(12, True)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 12, "/privacy"))
+    await dispatcher.feed_update(bot, _update(2, 12, "/delete"))
+    await dispatcher.feed_update(bot, _update(3, 12, "hello"))
+
+    assert any("14 days" in text and "45 days" in text for text in bot.texts)
+    assert runtime.delete_calls == [12]
+    assert runtime.answers == []
+    assert any("isn't available" in text for text in bot.texts)
+
+
+@pytest.mark.asyncio
+async def test_allowlist_denied_user_can_delete_their_own_data(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_access_mode="allowlist", telegram_allowed_user_ids="7")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 555, "/delete"))
+
+    assert runtime.delete_calls == [555]
+    assert DELETE_MESSAGE in bot.texts
+
+
+@pytest.mark.asyncio
+async def test_admin_is_not_locked_out_by_an_old_block_and_can_clear_it(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_admin_user_ids="1")
+    store = UserStore(settings.db_path)
+    store.set_blocked(1, True)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    await dispatcher.feed_update(bot, _update(1, 1, "hello"))
+    await dispatcher.feed_update(bot, _update(2, 1, "/unblock 1"))
+
+    assert runtime.answers == [(1, "hello")]
+    assert not store.get_user(1).blocked  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_block_rejects_non_ascii_overflowing_or_missing_ids(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, telegram_admin_user_ids="1")
+    store = UserStore(settings.db_path)
+    runtime = FakeRuntime()
+    dispatcher = build_dispatcher(settings, runtime, store)  # type: ignore[arg-type]
+    bot = FakeBot()
+
+    for update_id, text in enumerate(
+        ["/block", "/block abc", "/block 9223372036854775808", "/block ١٢"],
+        start=1,
+    ):
+        await dispatcher.feed_update(bot, _update(update_id, 1, text))
+
+    assert all("Usage:" in text for text in bot.texts)
+    assert store.stats()["users_blocked"] == 0
+
+
+def test_open_startup_is_refused_until_scoped_storage_exists(tmp_path: Path) -> None:
+    from surf_pal_bot.bot import ensure_open_access_supported
+
+    with pytest.raises(SystemExit, match="profile-scoped"):
+        ensure_open_access_supported(_settings(tmp_path, telegram_access_mode="open"))
+    ensure_open_access_supported(
+        _settings(
+            tmp_path,
+            telegram_access_mode="allowlist",
+            telegram_allowed_user_ids="7",
+            telegram_admin_user_ids="7",
+        )
+    )
+    with pytest.raises(SystemExit, match="multiple authorized users"):
+        ensure_open_access_supported(
+            _settings(
+                tmp_path,
+                telegram_access_mode="allowlist",
+                telegram_allowed_user_ids="7, 8",
+            )
+        )
+    with pytest.raises(SystemExit, match="multiple authorized users"):
+        ensure_open_access_supported(
+            _settings(
+                tmp_path,
+                telegram_access_mode="allowlist",
+                telegram_allowed_user_ids="7",
+                telegram_admin_user_ids="8",
+            )
+        )

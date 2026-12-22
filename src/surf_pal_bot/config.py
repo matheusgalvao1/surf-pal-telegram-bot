@@ -20,9 +20,13 @@ class Settings(BaseSettings):
 
     # --- Telegram -------------------------------------------------------
     telegram_bot_token: SecretStr
-    #: Comma-separated Telegram user ids allowed to talk to the bot.
-    #: Empty means "let anyone in" — fine for local testing, refused on Fly.
+    #: open: any private-chat Telegram user is auto-provisioned.
+    #: allowlist: emergency lockdown to TELEGRAM_ALLOWED_USER_IDS and admins.
+    telegram_access_mode: Literal["open", "allowlist"] = "open"
+    #: Comma-separated Telegram user ids allowed in allowlist mode.
     telegram_allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    #: Comma-separated admin ids: always allowed, can use /stats and /block.
+    telegram_admin_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
 
     # --- Model (OpenRouter is OpenAI-compatible) ------------------------
     openrouter_api_key: SecretStr
@@ -62,7 +66,9 @@ class Settings(BaseSettings):
     #: Only required when surf_pal_provider is "stormglass".
     stormglass_api_key: SecretStr | None = None
     surf_pal_timezone: str = "America/Sao_Paulo"
-    surf_pal_units: str = "surf"
+    surf_pal_units: str = "metric"
+    #: Optional contact appended to the OSM User-Agent, as their policy asks.
+    surf_pal_contact_email: str | None = None
     #: Override the MCP server binary. Auto-detected from the venv when unset.
     surf_pal_mcp_command: str | None = None
 
@@ -74,12 +80,22 @@ class Settings(BaseSettings):
     prompt_file: Path = Path("prompt/system.md")
     #: Delete conversations untouched for this long. 0 disables pruning.
     session_max_age_days: int = 7
+    #: Expire daily usage/rate-limit rows and inactive (non-blocked) user rows.
+    #: 0 disables expiry. Current-day quota counters are always retained.
+    data_retention_days: int = Field(default=30, ge=0)
 
-    @field_validator("telegram_allowed_user_ids", mode="before")
+    @field_validator("telegram_allowed_user_ids", "telegram_admin_user_ids", mode="before")
     @classmethod
     def _split_ids(cls, value: object) -> object:
         if isinstance(value, str):
             return [int(part) for part in value.replace(" ", "").split(",") if part]
+        return value
+
+    @field_validator("telegram_access_mode", mode="before")
+    @classmethod
+    def _normalize_access_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower() or "open"
         return value
 
     @field_validator("model_id")
@@ -101,7 +117,13 @@ class Settings(BaseSettings):
             return value.strip() or "all"
         return value
 
-    @field_validator("webhook_secret", "webhook_base_url", "stormglass_api_key", mode="before")
+    @field_validator(
+        "webhook_secret",
+        "webhook_base_url",
+        "stormglass_api_key",
+        "surf_pal_contact_email",
+        mode="before",
+    )
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         """An empty env var means "not configured", not an empty secret."""
@@ -135,6 +157,27 @@ class Settings(BaseSettings):
         return frozenset(self.telegram_allowed_user_ids)
 
     @property
+    def admins(self) -> frozenset[int]:
+        return frozenset(self.telegram_admin_user_ids)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "bot.db"
+
+    @property
+    def profiles_dir(self) -> Path:
+        return self.data_dir / "profiles"
+
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.admins
+
+    def allows(self, user_id: int) -> bool:
+        """Whether this Telegram user may talk to the bot."""
+        if self.is_admin(user_id) or self.telegram_access_mode == "open":
+            return True
+        return user_id in self.allowlist
+
+    @property
     def public_base_url(self) -> str | None:
         """Where Telegram can reach us, or None when we don't know."""
         if self.webhook_base_url:
@@ -159,4 +202,6 @@ class Settings(BaseSettings):
         }
         if self.stormglass_api_key is not None:
             env["STORMGLASS_API_KEY"] = self.stormglass_api_key.get_secret_value()
+        if self.surf_pal_contact_email is not None:
+            env["SURF_PAL_CONTACT_EMAIL"] = self.surf_pal_contact_email
         return env

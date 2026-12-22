@@ -167,8 +167,44 @@ class AgentRuntime:
                     await task
             raise TimeoutError(f"no answer within {self.settings.request_timeout_seconds}s")
 
+    @staticmethod
+    def _remove_path(path: Path) -> None:
+        """Remove a file/directory, raising on real failures."""
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.exists():
+            shutil.rmtree(path)
+
+    def _clear_session(self, user_id: int) -> None:
+        session_dir = self.settings.sessions_dir / f"session_tg-{int(user_id)}"
+        self._remove_path(session_dir)
+
+    def _clear_user_data(self, user_id: int) -> None:
+        uid = int(user_id)
+        self._clear_session(uid)
+        profile_dir = self.settings.profiles_dir / str(uid)
+        self._remove_path(profile_dir)
+        authorized = self.settings.admins | self.settings.allowlist
+        if authorized == {uid}:
+            # Standalone single-owner artifact still stores spots in the legacy file.
+            self._remove_path(self.settings.spots_file)
+
     def reset(self, user_id: int) -> None:
-        """Forget one user's conversation, leaving the surf-pal cache alone."""
-        session_dir = self.settings.sessions_dir / f"session_tg-{user_id}"
-        shutil.rmtree(session_dir, ignore_errors=True)
-        self._locks.pop(user_id, None)
+        """Synchronous compatibility wrapper for clearing one conversation."""
+        self._clear_session(user_id)
+
+    async def reset_user(self, user_id: int) -> None:
+        """Forget one user's conversation, serialized against an active turn.
+
+        The per-user lock is kept afterward: siblings waiting on it must not
+        observe a new lock object while an old turn still holds the first one.
+        """
+        lock = self._locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(self._clear_session, user_id)
+
+    async def delete_user_data(self, user_id: int) -> None:
+        """Delete conversation and spot profile, serialized against active turns."""
+        lock = self._locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(self._clear_user_data, user_id)
