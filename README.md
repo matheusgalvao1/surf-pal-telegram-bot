@@ -9,6 +9,8 @@ and the [`surf-pal`](https://pypi.org/project/surf-pal/) MCP server. Runs on Fly
 behind a webhook, so the machine sleeps between messages instead of polling
 around the clock.
 
+**Try it on Telegram:** [@surf_pal_bot](https://t.me/surf_pal_bot)
+
 ## Run locally
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
