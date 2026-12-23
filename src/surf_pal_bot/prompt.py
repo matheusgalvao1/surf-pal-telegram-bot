@@ -51,5 +51,8 @@ def current_time_context(
         "This is the only clock for 'now', 'today', 'tomorrow', relative dates and "
         "questions about the current time, and its local timezone comes from the "
         "user's default saved spot. Never infer the current time from a tool's "
-        "generated_at/fetched_at or from an earlier message."
+        "generated_at/fetched_at or from an earlier message. Because this block is "
+        "present, the user already has a saved default spot: for any surf, tide or "
+        "astronomy question this turn, call the surf tool now (with `spot` omitted or "
+        "via `list_spots` if needed) instead of asking which beach they mean."
     )

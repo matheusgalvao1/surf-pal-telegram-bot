@@ -169,7 +169,27 @@ to exercise the webhook path.
 
 The persona and house rules live in [`prompt/system.md`](prompt/system.md) —
 edit markdown, not Python. It is read once at startup, so restart (or redeploy)
-to pick up changes.
+to pick up changes. [`src/surf_pal_bot/plugins.py`](src/surf_pal_bot/plugins.py)
+keeps the final language/persona reminder after the skill-list block that
+`AgentSkills` appends at invocation time.
+
+### Behavioral evals
+
+Character and tool-use behavior is evaluated separately from unit tests, through
+the real Strands agent plus fake surf-pal tools (no forecast provider or OSM
+calls) and an LLM judge. Use them before changing the persona prompt, the skill,
+tool schemas or `MODEL_ID`:
+
+```sh
+uv run python -m evals.run --models deepseek/deepseek-v4.1-flash-1017 \
+  --judge-model openai/gpt-4.1-mini --trials 2
+```
+
+The runner prints per-model pass/fail, writes full replies and judgments to
+`evals/results/latest.json` (git-ignored), and exits non-zero unless every hard
+check passes, every reply matches the expected language, no assistant-ese is
+flagged, each scenario meets its persona minimum and the average persona score is
+≥ 4.2. See [`evals/README.md`](evals/README.md) for scenarios and rubric.
 
 `/reset` clears a conversation. The skill is vendored from the surf-pal repo
 because the container must be self-contained.

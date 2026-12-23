@@ -46,7 +46,7 @@ async def test_agent_gets_skill_and_reference_tool(tmp_path: Path) -> None:
     agent = runtime.build_agent(7)
     assert "read_skill_reference" in agent.tool_names
     # Persona comes from prompt/system.md, the skill block from the plugin.
-    assert "Chicken Joe" in (agent.system_prompt or "")
+    assert "João Frango" in (agent.system_prompt or "")
     assert "## Current time" not in (agent.system_prompt or "")
     assert "America/Sao_Paulo" not in (agent.system_prompt or "")
     assert "get_local_time" in agent.tool_names

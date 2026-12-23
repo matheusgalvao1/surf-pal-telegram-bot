@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp import StdioServerParameters, stdio_client
-from strands import Agent, AgentSkills
+from strands import Agent
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models.openai import OpenAIModel
 from strands.session import FileSessionManager
@@ -25,6 +25,7 @@ from strands.tools.mcp import MCPClient
 
 from .clock import build_local_time_tool, default_spot_timezone
 from .config import Settings
+from .plugins import build_plugins
 from .prompt import current_time_context, load_system_prompt
 from .retention import prune_sessions
 from .scoped_tools import PROFILE_ARGUMENT, ProfileScopedTool
@@ -536,7 +537,7 @@ class AgentRuntime:
                 build_local_time_tool(self.settings, user_id),
             ],
             system_prompt=system_prompt,
-            plugins=[AgentSkills(skills=str(self.settings.skills_dir.resolve()))],
+            plugins=build_plugins(str(self.settings.skills_dir.resolve())),
             session_manager=FileSessionManager(
                 session_id=f"tg-{user_id}",
                 storage_dir=str(self.settings.sessions_dir.resolve()),
