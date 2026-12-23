@@ -9,6 +9,7 @@ import pytest
 from aiogram.types import Update
 
 from surf_pal_bot.bot import (
+    BOT_COMMANDS,
     DELETE_MESSAGE,
     RESET_MESSAGE,
     WELCOME,
@@ -136,7 +137,7 @@ async def test_group_chat_messages_are_ignored(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_start_and_whoami_are_open_and_create_profile(tmp_path: Path) -> None:
+async def test_start_is_open_and_creates_profile(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     store = UserStore(settings.db_path)
     runtime = FakeRuntime()
@@ -144,12 +145,19 @@ async def test_start_and_whoami_are_open_and_create_profile(tmp_path: Path) -> N
     bot = FakeBot()
 
     await dispatcher.feed_update(bot, _update(1, 42, "/start"))
-    await dispatcher.feed_update(bot, _update(2, 42, "/whoami"))
 
     assert WELCOME in bot.texts
-    assert any("42" in text for text in bot.texts)
     assert runtime.answers == []
     assert store.stats()["users_total"] == 1
+
+
+def test_command_menu_is_portuguese_and_has_no_whoami() -> None:
+    commands = dict(BOT_COMMANDS)
+
+    assert "whoami" not in commands
+    assert list(commands) == ["start", "reset", "delete", "privacy", "about"]
+    assert commands["start"] == "O que este bot faz"
+    assert commands["delete"] == "Apagar histórico e picos salvos"
 
 
 @pytest.mark.asyncio
@@ -170,7 +178,7 @@ async def test_allowlist_mode_rejects_other_users_even_on_commands(tmp_path: Pat
     await dispatcher.feed_update(bot, _update(3, 7, "allowed"))
     await dispatcher.feed_update(bot, _update(4, 99, "admin"))
 
-    assert "private" in bot.texts[0].lower()
+    assert "privado" in bot.texts[0].lower()
     assert "555" in bot.texts[0]
     assert runtime.answers == [(7, "allowed"), (99, "admin")]
     assert store.get_user(555) is None
@@ -188,7 +196,7 @@ async def test_blocked_user_is_rejected_without_model_turn(tmp_path: Path) -> No
     await dispatcher.feed_update(bot, _update(1, 12, "hello"))
 
     assert runtime.answers == []
-    assert bot.texts == ["This bot isn't available for your account."]
+    assert bot.texts == ["Este bot não está disponível para a sua conta."]
 
 
 @pytest.mark.asyncio
@@ -220,7 +228,7 @@ async def test_admin_can_block_and_unblock_users(tmp_path: Path) -> None:
     await dispatcher.feed_update(bot, _update(2, 1, "/unblock 22"))
     assert not store.get_user(22).blocked  # type: ignore[union-attr]
     await dispatcher.feed_update(bot, _update(3, 2, "/stats"))
-    assert "Admin only." in bot.texts
+    assert "Só para admins." in bot.texts
 
 
 @pytest.mark.asyncio
@@ -273,7 +281,7 @@ async def test_delete_failure_is_reported_and_not_marked(tmp_path: Path) -> None
 
     await dispatcher.feed_update(bot, _update(1, 8, "/delete"))
 
-    assert "Couldn't delete" in bot.texts[-1]
+    assert "Não consegui apagar" in bot.texts[-1]
     assert store.get_user(8) is None
 
 
@@ -290,10 +298,10 @@ async def test_blocked_user_can_still_delete_and_read_privacy(tmp_path: Path) ->
     await dispatcher.feed_update(bot, _update(2, 12, "/delete"))
     await dispatcher.feed_update(bot, _update(3, 12, "hello"))
 
-    assert any("14 days" in text and "45 days" in text for text in bot.texts)
+    assert any("14 dias" in text and "45 dias" in text for text in bot.texts)
     assert runtime.delete_calls == [12]
     assert runtime.answers == []
-    assert any("isn't available" in text for text in bot.texts)
+    assert any("não está disponível" in text for text in bot.texts)
 
 
 @pytest.mark.asyncio
@@ -340,7 +348,7 @@ async def test_block_rejects_non_ascii_overflowing_or_missing_ids(tmp_path: Path
     ):
         await dispatcher.feed_update(bot, _update(update_id, 1, text))
 
-    assert all("Usage:" in text for text in bot.texts)
+    assert all("Uso:" in text for text in bot.texts)
     assert store.stats()["users_blocked"] == 0
 
 
@@ -356,7 +364,7 @@ async def test_daily_limit_rejects_without_calling_model(tmp_path: Path) -> None
     await dispatcher.feed_update(bot, _update(2, 5, "second"))
 
     assert runtime.answers == [(5, "first")]
-    assert "today's message limit" in bot.texts[-1]
+    assert "limite de mensagens de hoje" in bot.texts[-1]
 
 
 @pytest.mark.asyncio
@@ -371,7 +379,7 @@ async def test_burst_limit_rejects_quick_follow_up(tmp_path: Path) -> None:
     await dispatcher.feed_update(bot, _update(2, 5, "second"))
 
     assert runtime.answers == [(5, "first")]
-    assert "slow down" in bot.texts[-1]
+    assert "devagar" in bot.texts[-1]
 
 
 @pytest.mark.asyncio
@@ -385,7 +393,7 @@ async def test_too_long_message_is_rejected_before_quota(tmp_path: Path) -> None
     await dispatcher.feed_update(bot, _update(1, 5, "too long"))
 
     assert runtime.answers == []
-    assert "keep it under 5" in bot.texts[-1]
+    assert "até 5 caracteres" in bot.texts[-1]
     assert store.stats()["messages_today"] == 0
 
 
@@ -404,7 +412,7 @@ async def test_busy_error_becomes_friendly_reply(tmp_path: Path) -> None:
 
     await dispatcher.feed_update(bot, _update(1, 5, "hello"))
 
-    assert "lineup is packed" in bot.texts[-1]
+    assert "fila tá cheia" in bot.texts[-1]
     # Queue rejection happened before prepare/charging.
     assert store.stats()["messages_today"] == 0
 
@@ -428,7 +436,7 @@ async def test_user_blocked_while_queued_cannot_reach_model_or_spend_quota(
 
     await dispatcher.feed_update(bot, _update(1, 5, "hello"))
 
-    assert "isn't available" in bot.texts[-1]
+    assert "não está disponível" in bot.texts[-1]
     assert store.stats()["messages_today"] == 0
 
 
@@ -871,7 +879,7 @@ async def test_dispatcher_lock_respects_per_user_queue_limit(tmp_path: Path) -> 
     await first
 
     assert len(runtime.answers) == 1
-    assert any("previous question" in text for text in bot.texts)
+    assert any("pergunta anterior" in text for text in bot.texts)
 
 
 @pytest.mark.asyncio
@@ -948,7 +956,7 @@ async def test_saved_reply_defers_instead_of_busy_reply_when_lock_busy(tmp_path:
     await asyncio.wait_for(runtime.started.wait(), timeout=2)
     with pytest.raises(DeliveryDeferred):
         await dispatcher.feed_update(bot, second, update_id=2)
-    assert not any("previous question" in text for text in bot.texts)
+    assert not any("pergunta anterior" in text for text in bot.texts)
     assert [row.update_id for row in inbox.pending()] == [2]
     runtime.release.set()
     await first_task
@@ -1029,7 +1037,7 @@ async def test_reset_retry_clears_only_original_session_generation(tmp_path: Pat
 
     await dispatcher.feed_update(bot, update)
     assert not old_file.exists()
-    assert "Couldn't clear" in bot.texts[-1]
+    assert "Não consegui limpar" in bot.texts[-1]
 
     newer_file = session_dir / "session.json"
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -1038,7 +1046,7 @@ async def test_reset_retry_clears_only_original_session_generation(tmp_path: Pat
 
     assert newer_file.exists()
     assert newer_file.read_text(encoding="utf-8") == '{"new": true}'
-    assert "Couldn't clear" not in bot.texts[-1]
+    assert "Não consegui limpar" not in bot.texts[-1]
 
 
 @pytest.mark.asyncio
@@ -1064,7 +1072,7 @@ async def test_failed_retirement_does_not_let_reset_replay_erase_new_history(
     update = _update(30, 5, "/reset", message_id=300)
 
     await dispatcher.feed_update(bot, update)
-    assert "Couldn't clear" in bot.texts[-1]
+    assert "Não consegui limpar" in bot.texts[-1]
     assert old_file.exists()
 
     newer_file = session_dir / "message_0.json"
@@ -1155,7 +1163,7 @@ async def test_upgrade_from_legacy_reset_intents_does_not_clear_current_session(
 
     await dispatcher.feed_update(bot, update)
     assert current.exists()
-    assert "Couldn't clear" in bot.texts[-1]
+    assert "Não consegui limpar" in bot.texts[-1]
 
     # A fresh reset command still works after the schema migration.
     await dispatcher.feed_update(bot, _update(31, 5, "/reset", message_id=301))

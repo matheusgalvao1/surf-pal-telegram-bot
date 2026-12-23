@@ -38,6 +38,13 @@ def test_persona_keeps_the_answer_shape() -> None:
         assert section in text
 
 
+def test_prompt_defaults_to_brazilian_portuguese_and_matches_other_languages() -> None:
+    text = " ".join(load_system_prompt(PROMPT).split())
+    assert "Expect Brazilian users" in text
+    assert "reply in Brazilian Portuguese by default" in text
+    assert "If the person writes in another language, reply in that language instead" in text
+
+
 def test_missing_prompt_fails_loudly(tmp_path: Path) -> None:
     with pytest.raises(PromptMissingError):
         load_system_prompt(tmp_path / "nope.md")

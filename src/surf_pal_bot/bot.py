@@ -45,53 +45,65 @@ TELEGRAM_CALL_TIMEOUT_SECONDS = 30.0
 #: Total time we will wait out Telegram flood-control responses for one message.
 TELEGRAM_RETRY_BUDGET_SECONDS = 120.0
 
-RESET_MESSAGE = "🫧 All clear. New swell, new conversation."
+RESET_MESSAGE = "🫧 Tudo limpo. Mar novo, conversa nova."
 DELETE_MESSAGE = (
-    "Deleted your conversation history and saved breaks. Usage counters are kept "
-    "for abuse and cost control. Send a message whenever you want to start again."
+    "Apaguei seu histórico de conversa e seus picos salvos. Os contadores de uso "
+    "ficam guardados para controle de abuso e custo. Manda uma mensagem quando "
+    "quiser começar de novo."
 )
 
 WELCOME = (
     "<b>Surf Pal</b>\n\n"
-    "Ask me about a break and I'll tell you whether it's worth paddling out.\n\n"
-    "• <i>How's the surf today?</i>\n"
-    "• <i>Is Praia do Rosa worth it on Saturday?</i>\n"
-    "• <i>What's the tide doing this afternoon?</i>\n\n"
-    "/reset starts the conversation over. /delete removes your history and saved "
-    "breaks. /privacy explains what is stored."
+    "Me pergunta sobre um pico e eu te falo se vale a pena cair na água.\n\n"
+    "• <i>Como tá o surf hoje?</i>\n"
+    "• <i>Vale a pena Praia do Rosa no sábado?</i>\n"
+    "• <i>Como tá a maré essa tarde?</i>\n\n"
+    "/reset começa a conversa do zero. /delete apaga seu histórico e seus picos "
+    "salvos. /privacy explica o que é guardado."
 )
 
 
 def privacy_message(settings: Settings) -> str:
     sessions = (
-        f"Conversations untouched for {settings.session_max_age_days} days are pruned."
+        f"Conversas sem atividade há mais de {settings.session_max_age_days} dias são apagadas."
         if settings.session_max_age_days > 0
-        else "Conversations are kept until you clear them."
+        else "As conversas ficam guardadas até você limpá-las."
     )
     data = (
-        f"Usage counters and inactive user records expire after "
-        f"{settings.data_retention_days} days; blocked accounts are retained for moderation."
+        f"Contadores de uso e cadastros inativos expiram depois de "
+        f"{settings.data_retention_days} dias; contas bloqueadas ficam retidas para moderação."
         if settings.data_retention_days > 0
-        else "Usage counters and user records are kept for abuse and cost control."
+        else "Contadores de uso e cadastros ficam guardados para controle de abuso e custo."
     )
     return (
-        "<b>Privacy</b>\n\n"
-        "Surf Pal stores your Telegram user id, saved surf spots and conversation "
-        "history on its server so it can answer you. Conversations are sent to "
-        "OpenRouter and the configured model provider to generate replies. Forecast "
-        "data comes from Open-Meteo and place lookups from OpenStreetMap/Nominatim.\n\n"
+        "<b>Privacidade</b>\n\n"
+        "O Surf Pal guarda no servidor seu id de usuário do Telegram, seus picos "
+        "salvos e o histórico de conversa para conseguir te responder. As conversas "
+        "são enviadas ao OpenRouter e ao provedor de modelo configurado para gerar as "
+        "respostas. Os dados de previsão vêm do Open-Meteo e as buscas de lugares do "
+        "OpenStreetMap/Nominatim.\n\n"
         f"{sessions} {data}\n\n"
-        "/reset clears the current conversation; /delete removes your history and "
-        "saved spots. Shared forecast and place caches contain no conversation "
-        "history; place-search cache keys are hashed. Server volume backups may "
-        "retain data according to the hosting snapshot retention."
+        "/reset limpa a conversa atual; /delete apaga seu histórico e seus picos "
+        "salvos. Os caches compartilhados de previsão e lugares não contêm histórico "
+        "de conversa; as chaves de cache de busca de lugares usam hash. Backups do "
+        "volume do servidor podem reter dados conforme a retenção de snapshots da "
+        "hospedagem."
     )
 
 
 ABOUT_MESSAGE = (
-    "<b>About</b>\n\n"
-    "Surf Pal uses the surf-pal MCP server. Weather and marine data by "
-    "Open-Meteo (CC BY 4.0); place data © OpenStreetMap contributors."
+    "<b>Sobre</b>\n\n"
+    "O Surf Pal usa o servidor MCP surf-pal. Dados de clima e mar por "
+    "Open-Meteo (CC BY 4.0); dados de lugares © colaboradores do OpenStreetMap."
+)
+
+#: Telegram command-menu entries, in Brazilian Portuguese.
+BOT_COMMANDS = (
+    ("start", "O que este bot faz"),
+    ("reset", "Começar a conversa do zero"),
+    ("delete", "Apagar histórico e picos salvos"),
+    ("privacy", "Quais dados são guardados"),
+    ("about", "Fontes dos dados e atribuição"),
 )
 
 
@@ -128,14 +140,14 @@ async def admit_user(
     if not settings.allows(user.id):
         logger.warning("rejected user_id=%s username=%s", user.id, user.username)
         await _reply(
-            message, f"This bot is private. Your Telegram user id is <code>{user.id}</code>."
+            message, f"Este bot é privado. Seu id de usuário do Telegram é <code>{user.id}</code>."
         )
         return None
 
     record = await asyncio.to_thread(store.ensure_user, user.id)
     if record.blocked and not settings.is_admin(user.id):
         logger.warning("blocked user_id=%s", user.id)
-        await _reply(message, "This bot isn't available for your account.")
+        await _reply(message, "Este bot não está disponível para a sua conta.")
         return None
     return record
 
@@ -224,7 +236,7 @@ async def _send_answer(
     progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> None:
     """Send the answer as one or more messages, resuming after saved chunks."""
-    chunks = chunk_markdown(answer) or ["I don't have an answer for that."]
+    chunks = chunk_markdown(answer) or ["Não tenho uma resposta para isso."]
     for index in range(max(0, start_index), len(chunks)):
         chunk = chunks[index]
         try:
@@ -240,14 +252,16 @@ async def _send_answer(
 def limit_message(decision: LimitDecision, settings: Settings) -> str:
     """Human reply for a rate/daily quota rejection."""
     if decision.reason == "daily":
-        return "You've hit today's message limit. Try again tomorrow."
+        return "Você atingiu o limite de mensagens de hoje. Tenta de novo amanhã."
     if decision.reason == "global":
-        return "Surf Pal has reached today's shared message limit. Try again tomorrow."
+        return (
+            "O Surf Pal atingiu o limite compartilhado de mensagens de hoje. Tenta de novo amanhã."
+        )
     if decision.reason == "burst":
         seconds = max(1, decision.retry_after_seconds)
-        unit = "second" if seconds == 1 else "seconds"
-        return f"Whoa, slow down a little — try again in {seconds} {unit}."
-    return "Can't take that message right now — try again shortly."
+        unit = "segundo" if seconds == 1 else "segundos"
+        return f"Opa, devagar aí — tenta de novo em {seconds} {unit}."
+    return "Não consigo pegar essa mensagem agora — tenta de novo daqui a pouco."
 
 
 def build_dispatcher(
@@ -307,13 +321,6 @@ def build_dispatcher(
             return
         await _reply(message, WELCOME)
 
-    @router.message(Command("whoami"))
-    async def whoami(message: Message) -> None:
-        if await admit_user(message, settings, store) is None:
-            return
-        assert message.from_user is not None
-        await _reply(message, f"Your Telegram user id is <code>{message.from_user.id}</code>.")
-
     @router.message(Command("reset"))
     async def reset(message: Message) -> None:
         record = await admit_user(message, settings, store)
@@ -357,7 +364,7 @@ def build_dispatcher(
                             "reset intent %s aborted earlier; not clearing session",
                             message_id,
                         )
-                        await _reply(message, "Couldn't clear that one — try again?")
+                        await _reply(message, "Não consegui limpar isso — tenta de novo?")
                         return
                     if state == "prepared":
                         try:
@@ -380,7 +387,7 @@ def build_dispatcher(
                 raise
             except Exception:
                 logger.exception("reset failed user_id=%s", record.user_id)
-                await _reply(message, "Couldn't clear that one — try again?")
+                await _reply(message, "Não consegui limpar isso — tenta de novo?")
                 return
             await _reply(message, RESET_MESSAGE)
 
@@ -425,7 +432,7 @@ def build_dispatcher(
                 raise
             except Exception:
                 logger.exception("delete failed user_id=%s", user_id)
-                await _reply(message, "Couldn't delete that data — try again?")
+                await _reply(message, "Não consegui apagar esses dados — tenta de novo?")
                 return
             await _reply(message, DELETE_MESSAGE)
 
@@ -447,19 +454,20 @@ def build_dispatcher(
         if record is None:
             return
         if not settings.is_admin(record.user_id):
-            await _reply(message, "Admin only.")
+            await _reply(message, "Só para admins.")
             return
         values = await asyncio.to_thread(store.stats)
         await _reply(
             message,
-            "<b>Stats</b>\n"
-            f"Users: {values['users_total']} total, {values['users_active_today']} active today, "
-            f"{values['users_blocked']} blocked\n"
-            f"Messages: {values['messages_today']} today / "
-            f"{settings.global_daily_messages or '∞'} cap, "
-            f"{values['messages_total']} total\n"
-            f"Tokens today: {values['input_tokens_today']} in / "
-            f"{values['output_tokens_today']} out",
+            "<b>Estatísticas</b>\n"
+            f"Usuários: {values['users_total']} no total, "
+            f"{values['users_active_today']} ativos hoje, "
+            f"{values['users_blocked']} bloqueados\n"
+            f"Mensagens: {values['messages_today']} hoje / "
+            f"limite {settings.global_daily_messages or '∞'}, "
+            f"{values['messages_total']} no total\n"
+            f"Tokens hoje: {values['input_tokens_today']} entrada / "
+            f"{values['output_tokens_today']} saída",
         )
 
     async def set_blocked(message: Message, *, blocked: bool) -> None:
@@ -467,14 +475,14 @@ def build_dispatcher(
         if record is None:
             return
         if not settings.is_admin(record.user_id):
-            await _reply(message, "Admin only.")
+            await _reply(message, "Só para admins.")
             return
         target = parse_user_id_arg(message.text)
         if target is None:
-            await _reply(message, "Usage: /block &lt;telegram_user_id&gt;")
+            await _reply(message, "Uso: /block &lt;telegram_user_id&gt;")
             return
         if blocked and (settings.is_admin(target) or target == record.user_id):
-            await _reply(message, "Can't block an admin.")
+            await _reply(message, "Não dá para bloquear um admin.")
             return
         await asyncio.to_thread(store.set_blocked, target, blocked)
         logger.info(
@@ -483,8 +491,8 @@ def build_dispatcher(
             record.user_id,
             target,
         )
-        state = "blocked" if blocked else "unblocked"
-        await _reply(message, f"User <code>{target}</code> is now {state}.")
+        action = "bloqueado" if blocked else "desbloqueado"
+        await _reply(message, f"Usuário <code>{target}</code> foi {action}.")
 
     @router.message(Command("block"))
     async def block(message: Message) -> None:
@@ -573,31 +581,34 @@ def build_dispatcher(
                 if exc.reason == "deleted":
                     return
                 if exc.reason == "blocked":
-                    answer = "This bot isn't available for your account."
+                    answer = "Este bot não está disponível para a sua conta."
                 else:
-                    answer = "Couldn't start that turn right now — try again shortly."
+                    answer = "Não consegui começar a responder agora — tenta de novo daqui a pouco."
             except BusyError as exc:
                 logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
                 if exc.reason == "user":
                     answer = (
-                        "I'm still working on your previous question — give me a moment "
-                        "and try again."
+                        "Ainda tô terminando sua pergunta anterior — me dá um instante "
+                        "e tenta de novo."
                     )
                 else:
-                    answer = "The lineup is packed right now — try again in a minute."
+                    answer = "A fila tá cheia agora — tenta de novo em um minuto."
             except TimeoutError:
                 logger.warning("agent timed out user_id=%s", record.user_id)
-                answer = "That one timed out. Try again, or ask a narrower question."
+                answer = (
+                    "Essa resposta demorou demais e expirou. Tenta de novo, ou faz uma "
+                    "pergunta mais específica."
+                )
             except Exception:
                 logger.exception("agent failed user_id=%s", record.user_id)
-                answer = "Something broke on my side. Try again in a moment."
+                answer = "Algo deu errado do meu lado. Tenta de novo em um instante."
             finally:
                 typing.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await typing
 
             if not answer:
-                answer = "I couldn't put an answer together from that. Try rephrasing?"
+                answer = "Não consegui montar uma resposta com isso. Tenta reformular?"
             if update_id is not None:
                 replies.set(update_id, record.user_id, message_id, answer, 0)
             if inbox is not None and update_id is not None:
@@ -628,8 +639,8 @@ def build_dispatcher(
         if settings.max_input_chars and len(text) > settings.max_input_chars:
             await _reply(
                 message,
-                "That message is a bit long — keep it under "
-                f"{settings.max_input_chars} characters.",
+                "Essa mensagem ficou um pouco longa — deixa com até "
+                f"{settings.max_input_chars} caracteres.",
             )
             return
         has_saved_reply = False
@@ -653,10 +664,10 @@ def build_dispatcher(
             logger.info("agent busy user_id=%s reason=%s", record.user_id, exc.reason)
             if exc.reason == "user":
                 answer = (
-                    "I'm still working on your previous question — give me a moment and try again."
+                    "Ainda tô terminando sua pergunta anterior — me dá um instante e tenta de novo."
                 )
             else:
-                answer = "The lineup is packed right now — try again in a minute."
+                answer = "A fila tá cheia agora — tenta de novo em um minuto."
             await _send_answer(message, answer)
 
     @router.message()
@@ -664,7 +675,7 @@ def build_dispatcher(
         logger.info("unhandled update chat_id=%s type=%s", message.chat.id, message.content_type)
         if await admit_user(message, settings, store) is None:
             return
-        await _reply(message, "Send me a text question about a surf break.")
+        await _reply(message, "Me manda uma pergunta em texto sobre um pico de surf.")
 
     dispatcher.include_router(router)
     return dispatcher
@@ -819,12 +830,8 @@ async def run(settings: Settings) -> None:
         await asyncio.wait_for(
             bot.set_my_commands(
                 [
-                    BotCommand(command="start", description="What this bot does"),
-                    BotCommand(command="reset", description="Start the conversation over"),
-                    BotCommand(command="delete", description="Delete history and saved spots"),
-                    BotCommand(command="privacy", description="What data is stored"),
-                    BotCommand(command="about", description="Data sources and attribution"),
-                    BotCommand(command="whoami", description="Show your Telegram user id"),
+                    BotCommand(command=name, description=description)
+                    for name, description in BOT_COMMANDS
                 ]
             ),
             TELEGRAM_CALL_TIMEOUT_SECONDS,

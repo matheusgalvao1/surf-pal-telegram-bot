@@ -26,7 +26,7 @@ uv run surf-pal-bot
 | `TELEGRAM_BOT_TOKEN` | yes | [@BotFather](https://t.me/BotFather) → `/newbot` |
 | `TELEGRAM_ACCESS_MODE` | optional; default `open` | `open` auto-provisions private chats; `allowlist` is an emergency lockdown |
 | `TELEGRAM_ADMIN_USER_IDS` | recommended | comma-separated ids allowed to use `/stats`, `/block`, `/unblock` |
-| `TELEGRAM_ALLOWED_USER_IDS` | only in `allowlist` mode | send `/whoami` to your bot to discover an id |
+| `TELEGRAM_ALLOWED_USER_IDS` | only in `allowlist` mode | message the bot; if denied, the reply shows your id |
 | `OPENROUTER_API_KEY` | yes | <https://openrouter.ai/keys> |
 | `SURF_PAL_PROVIDER` | optional; default `stormglass` | set `openmeteo` for keyless forecasts |
 | `STORMGLASS_API_KEY` | only for Stormglass | <https://stormglass.io> (free tier) |
@@ -70,9 +70,12 @@ because an autostopping machine cannot poll.
 The volume at `/data` holds forecast snapshots, saved breaks, SQLite user/usage
 state and chat history. Without it, every deploy re-spends a forecast request
 per spot. Open mode auto-provisions any private-chat Telegram user; commands
-like `/start`, `/reset`, `/delete`, `/privacy`, `/about` and `/whoami` are
-covered by the same admission check. Group chats are ignored. If abuse appears,
-switch `TELEGRAM_ACCESS_MODE=allowlist` and set `TELEGRAM_ALLOWED_USER_IDS`.
+like `/start`, `/reset`, `/delete`, `/privacy`, `/about` and the admin commands
+`/stats`, `/block`, `/unblock` are covered by the same admission check. Group
+chats are ignored. If abuse appears, switch `TELEGRAM_ACCESS_MODE=allowlist` and
+set `TELEGRAM_ALLOWED_USER_IDS`. Bot replies and the Telegram command menu are
+in Brazilian Portuguese; the model defaults to Brazilian Portuguese and replies
+in other languages when the user writes in them.
 
 ## Cost
 
