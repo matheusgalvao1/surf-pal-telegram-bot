@@ -11,7 +11,7 @@ PROMPT = Path(__file__).resolve().parents[1] / "prompt" / "system.md"
 
 def test_prompt_ships_with_the_repo_and_loads() -> None:
     text = load_system_prompt(PROMPT)
-    assert text.startswith("# Chicken Joe")
+    assert text.startswith("# João Frango")
 
 
 def test_guardrails_survive_persona_edits() -> None:
@@ -36,6 +36,15 @@ def test_persona_keeps_the_answer_shape() -> None:
     text = load_system_prompt(PROMPT)
     for section in ("Verdict", "Best window", "Caveats"):
         assert section in text
+
+
+def test_persona_has_brazilian_voice_and_examples_not_translationese() -> None:
+    text = load_system_prompt(PROMPT)
+    assert "João Frango" in text
+    assert "Pantanal" in text
+    assert "Como ele soa" in text
+    assert "Antes de responder" in text
+    assert "Tá suave" in text or "tá suave" in text
 
 
 def test_prompt_defaults_to_brazilian_portuguese_and_matches_other_languages() -> None:

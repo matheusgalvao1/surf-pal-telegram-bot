@@ -13,3 +13,6 @@ build/
 
 # Local state created by the bot
 data/
+
+# Generated eval reports
+evals/results/
