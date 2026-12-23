@@ -18,12 +18,34 @@ uv run python -m evals.run --models deepseek/deepseek-v4.1-flash-1017 \
 
 # Compare models in one report.
 uv run python -m evals.run \
-  --models deepseek/deepseek-v4.1-flash-1017,anthropic/claude-sonnet-4.5 \
+  --models deepseek/deepseek-v4.1-flash-1017,google/gemini-2.5-flash-lite \
   --judge-model openai/gpt-4.1-mini --trials 2
 
 # Fast single-scenario check while editing the prompt.
 uv run python -m evals.run --scenarios good_forecast,english_forecast --trials 1
 ```
+
+### Model price guardrail (mandatory)
+
+Before creating any candidate or judge client, the runner fetches OpenRouter's
+public `/models` pricing and refuses models above **$2.00 per 1,000,000 tokens**
+(input or output; candidate and judge both checked). It prints the resolved
+prices before any paid request. To run a more expensive model, get the user's
+explicit approval in the current conversation and only then pass:
+
+```sh
+--approve-expensive-models
+```
+
+Never pass that flag without explicit approval. `--max-price-per-million` (env
+`EVAL_MAX_PRICE_PER_MILLION`) defaults to 2.0. Unavailable pricing also blocks
+the run unless explicitly approved. If pricing cannot be fetched and approval
+was given, the runner warns and continues; otherwise it exits 2 before making
+requests.
+
+Keep eval runs frugal: start with a small `--scenarios` subset and `--trials 1`
+on a cheap model, estimate the worst-case cost (including judge calls and
+retries), and report pricing/cost before a large sweep.
 
 Environment:
 

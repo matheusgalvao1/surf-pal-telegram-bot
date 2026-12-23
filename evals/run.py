@@ -6,10 +6,12 @@ import json
 import os
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib import request as urlrequest
 
 from strands import Agent
 from strands.agent.conversation_manager import SlidingWindowConversationManager
@@ -32,9 +34,141 @@ from .scenarios import SCENARIOS, Scenario
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT_FILE = ROOT / "prompt" / "system.md"
 SKILLS_DIR = ROOT / "skills"
+DEFAULT_EVAL_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 DEFAULT_JUDGE_MODEL = "openai/gpt-4.1-mini"
+DEFAULT_MAX_PRICE_PER_MILLION = 2.0
 DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_OUTPUT_TOKENS = 8000
+
+
+class ModelPriceLookupError(RuntimeError):
+    """Pricing could not be fetched before a paid model call."""
+
+
+class PriceLimitExceeded(RuntimeError):
+    """A model exceeds the configured per-token price ceiling."""
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    model: str
+    prompt_per_million: float | None = None
+    completion_per_million: float | None = None
+
+    @property
+    def known(self) -> bool:
+        return self.prompt_per_million is not None and self.completion_per_million is not None
+
+    def exceeds(self, max_per_million: float) -> bool:
+        if not self.known:
+            return True
+        assert self.prompt_per_million is not None
+        assert self.completion_per_million is not None
+        return (
+            self.prompt_per_million > max_per_million
+            or self.completion_per_million > max_per_million
+        )
+
+    def describe(self) -> str:
+        if not self.known:
+            return f"{self.model}: pricing unavailable"
+        return (
+            f"{self.model}: input ${self.prompt_per_million:.2f}/1M, "
+            f"output ${self.completion_per_million:.2f}/1M"
+        )
+
+
+def _to_per_million(value: Any) -> float | None:
+    try:
+        per_token = float(value)
+    except (TypeError, ValueError):
+        return None
+    if per_token < 0:
+        return None
+    return round(per_token * 1_000_000, 6)
+
+
+def parse_openrouter_pricing(payload: Mapping[str, Any]) -> dict[str, ModelPrice]:
+    """Convert OpenRouter `/models` pricing (USD per token) to per-million prices."""
+    prices: dict[str, ModelPrice] = {}
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return prices
+    for item in data:
+        if not isinstance(item, Mapping):
+            continue
+        model = item.get("id")
+        pricing = item.get("pricing")
+        if not isinstance(model, str) or not isinstance(pricing, Mapping):
+            continue
+        prompt = _to_per_million(pricing.get("prompt"))
+        completion = _to_per_million(pricing.get("completion"))
+        if prompt is not None and completion is not None:
+            prices[model] = ModelPrice(model, prompt, completion)
+    return prices
+
+
+def fetch_openrouter_pricing(
+    base_url: str | None = None,
+    *,
+    timeout: float = 20.0,
+) -> dict[str, ModelPrice]:
+    base = (
+        base_url or os.getenv("EVAL_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    ).rstrip("/")
+    url = f"{base}/models"
+    request_obj = urlrequest.Request(
+        url,
+        headers={"User-Agent": "surf-pal-bot-evals/0.1"},
+    )
+    try:
+        with urlrequest.urlopen(request_obj, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise ModelPriceLookupError(
+            f"Could not fetch model pricing from {url}: {type(exc).__name__}: {exc}"
+        ) from exc
+    return parse_openrouter_pricing(payload)
+
+
+def check_model_prices(
+    model_ids: list[str],
+    prices: Mapping[str, ModelPrice],
+    *,
+    max_price_per_million: float,
+    approved: bool = False,
+) -> list[ModelPrice]:
+    """Check candidate and judge models before any model request.
+
+    Unknown or above-ceiling models block the run unless the user explicitly
+    approved expensive models for this conversation and the flag was passed.
+    """
+    resolved: list[ModelPrice] = []
+    blocked: list[ModelPrice] = []
+    seen: set[str] = set()
+    for model in model_ids:
+        if model in seen:
+            continue
+        seen.add(model)
+        price = prices.get(model, ModelPrice(model))
+        resolved.append(price)
+        if price.exceeds(max_price_per_million):
+            blocked.append(price)
+    if blocked and not approved:
+        reasons = []
+        for price in blocked:
+            if not price.known:
+                reasons.append(f"  - {price.describe()} (cannot verify the ceiling)")
+            else:
+                reasons.append(f"  - {price.describe()} (limit ${max_price_per_million:.2f}/1M)")
+        raise PriceLimitExceeded(
+            "Refusing to make paid model requests above the price ceiling:\n"
+            + "\n".join(reasons)
+            + "\nPricing covers both candidate and judge models. Ask the user for explicit "
+            "approval in this conversation before re-running with "
+            "--approve-expensive-models."
+        )
+    return resolved
 
 
 @dataclass
@@ -268,7 +402,7 @@ def _load_local_env(path: Path | None = None) -> None:
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run João Frango behavioral evals.")
-    default_models = os.getenv("EVAL_MODELS", os.getenv("MODEL_ID", "anthropic/claude-sonnet-4.5"))
+    default_models = os.getenv("EVAL_MODELS", os.getenv("MODEL_ID", DEFAULT_EVAL_MODEL))
     parser.add_argument(
         "--models",
         default=",".join(part.strip() for part in default_models.split(",") if part.strip()),
@@ -277,6 +411,23 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--judge-model",
         default=os.getenv("EVAL_JUDGE_MODEL", DEFAULT_JUDGE_MODEL),
+    )
+    parser.add_argument(
+        "--max-price-per-million",
+        type=float,
+        default=float(os.getenv("EVAL_MAX_PRICE_PER_MILLION", str(DEFAULT_MAX_PRICE_PER_MILLION))),
+        help=(
+            "Hard USD ceiling per 1M tokens for candidate and judge models "
+            "(default $2.00; above this requires explicit approval)."
+        ),
+    )
+    parser.add_argument(
+        "--approve-expensive-models",
+        action="store_true",
+        help=(
+            "Allow models above --max-price-per-million. Only pass after the user "
+            "explicitly approved the cost in this conversation."
+        ),
     )
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument(
@@ -308,6 +459,30 @@ async def _run(args: argparse.Namespace) -> int:
     if not scenarios:
         raise RuntimeError(f"no scenarios matched {sorted(scenario_filter)}")
     scenarios_by_id = {scenario.id: scenario for scenario in scenarios}
+
+    # Refuse before any paid request if a candidate or judge is above the ceiling.
+    pricing: dict[str, ModelPrice] = {}
+    try:
+        pricing = fetch_openrouter_pricing()
+    except ModelPriceLookupError as exc:
+        if not args.approve_expensive_models:
+            raise
+        print(f"WARNING: {exc}; continuing only because approval was supplied")
+    checked = check_model_prices(
+        [*models, args.judge_model],
+        pricing,
+        max_price_per_million=args.max_price_per_million,
+        approved=args.approve_expensive_models,
+    )
+    print(
+        f"Model pricing check (limit ${args.max_price_per_million:.2f}/1M tokens; "
+        "candidate + judge):"
+    )
+    for price in checked:
+        marker = "ABOVE LIMIT" if price.exceeds(args.max_price_per_million) else "ok"
+        print(f"  {price.describe()} [{marker}]")
+    if args.approve_expensive_models:
+        print("  NOTE: expensive models approved via --approve-expensive-models")
 
     judge_client = make_judge_client()
     semaphore = asyncio.Semaphore(max(1, args.concurrency))
@@ -389,7 +564,11 @@ async def _run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     _load_local_env()
     args = _parse_args(sys.argv[1:] if argv is None else argv)
-    return asyncio.run(_run(args))
+    try:
+        return asyncio.run(_run(args))
+    except (ModelPriceLookupError, PriceLimitExceeded) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
