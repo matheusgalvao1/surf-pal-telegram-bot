@@ -189,7 +189,10 @@ The runner prints per-model pass/fail, writes full replies and judgments to
 `evals/results/latest.json` (git-ignored), and exits non-zero unless every hard
 check passes, every reply matches the expected language, no assistant-ese is
 flagged, each scenario meets its persona minimum and the average persona score is
-≥ 4.2. See [`evals/README.md`](evals/README.md) for scenarios and rubric.
+≥ 4.2. It also enforces a **$2/1M-token ceiling** for candidate and judge models
+before any paid request; a more expensive model requires the user's explicit
+approval and `--approve-expensive-models`. See [`AGENTS.md`](AGENTS.md) and
+[`evals/README.md`](evals/README.md) for details.
 
 `/reset` clears a conversation. The skill is vendored from the surf-pal repo
 because the container must be self-contained.
